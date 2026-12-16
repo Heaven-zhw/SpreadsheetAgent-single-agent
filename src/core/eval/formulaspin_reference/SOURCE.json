@@ -1,0 +1,23 @@
+{
+  "paper": "https://arxiv.org/pdf/2607.19354",
+  "formulaspin_repo": "https://github.com/xTronzZ/FormulaSPIN",
+  "formulaspin_tree_sha": "8cb4e5ff1b2f2ed38ab88e51fc141a16d62b371e",
+  "nl2formula_repo": "https://github.com/timetub/NL2Formula",
+  "nl2formula_tree_sha": "bd45ed38dc6bf244366ae8a262055c38217c1d54",
+  "downloaded_test": "https://raw.githubusercontent.com/timetub/NL2Formula/main/dataset/test.json",
+  "local_test_sha256": "63c20a139ffac17dcec8cd26515c337848f303f2ee2d655a5a2ca1ba72d4d983",
+  "test_tables": 3136,
+  "test_questions": 10111,
+  "test_levels": {
+    "easy": 3332,
+    "medium": 4900,
+    "hard": 1019,
+    "Calculation": 860
+  },
+  "scope": "Paper and source inspection plus one local simulator test. No SpreadsheetAgent integration or model benchmark started.",
+  "files": {
+    "execution_engine.py": "1bb83382389c3067936817ad87090237850a94c3f17601fd317af858e202837c",
+    "formula_simulator.py": "b85d20e5efd14a92aa9eb41b2fa21c4971e525ee14c87f1cade4ce86dff45672",
+    "evaluate.py": "9a75ec90c6fd8d7c8029105134f999f6f9797e744feceb70acfcc45ac50e6bf2"
+  }
+}

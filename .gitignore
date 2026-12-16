@@ -1,0 +1,27 @@
+# Python 缓存和虚拟环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 本地密钥配置
+.env
+.env.*
+!.env.example
+
+# 数据集及压缩包
+/src/data/
+/src/data.tar.xz
+
+# 实验输出
+/src/outs/*
+
+# 分析产物
+/src/single_error_analysis/
+*.log
+
+# 编辑器及系统文件
+.vscode/
+.idea/
+.DS_Store

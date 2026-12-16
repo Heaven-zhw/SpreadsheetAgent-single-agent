@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# 用法：激活 spreadsheetagent 环境、启动服务，然后 bash run_single_agent.sh。
+# 新模型：将本脚本复制到同一项目目录，修改下面的配置即可。
+set -euo pipefail
+
+# ==================== 1. 每次实验修改这里 ====================
+
+MODEL_NAME="gemma-4-12B-it"
+MODEL_URL="http://10.26.35.37:33374/v1"
+# MODEL_NAME="Qwen3.5-9B"
+# MODEL_URL="http://10.26.35.37:33370/v1"
+
+
+AGENT_POLICY="legacy"  # legacy / autonomous / agenda
+
+# 按数组顺序依次运行；只跑一项或两项时，删除不需要的名称。
+# realhit     = RealHiTBench，2384题
+# spreadsheet = SpreadsheetBench，原始912题
+# verified    = SpreadsheetBench Verified，完整400题
+# DATASETS=(realhit spreadsheet verified)
+DATASETS=(realhit spreadsheet)
+# DATASETS=(verified)
+
+# 只用于 SpreadsheetBench，RealHiT 不传这个参数。
+EVAL_VERSION="augment"  # augment / official / aug_recalc / offic_recalc
+
+# 空字符串表示根据 MODEL_NAME 自动命名；也可以手动指定目录标签。
+# gemma-4-12B-it -> gemma4_12b_it；Qwen3.5-35B-A3B -> qwen3_5_35b_a3b
+MODEL_TAG="gemma4_12b_it"
+RUN_TAG="$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)"
+PYTHON_BIN="python"  # 使用当前已激活环境中的 Python
+
+COMMON_ARGS=(
+  --url "$MODEL_URL"
+  --model_name "$MODEL_NAME"
+  --api_key 1234
+  --code_exec_url 127.0.0.1:18087
+  --excel2image_url 127.0.0.1:18007
+  --agent_policy "$AGENT_POLICY"
+  --workers 8
+  --max_turns 20
+  --max_tokens 4096
+  --no-thinking
+  --temperature 0
+  --top_p 1
+  --save_images
+)
+# 使用环境变量认证：删除 --api_key 1234，运行前 export API_KEY='你的密钥'。
+# 关闭认证：--api_key none。启用思考：--thinking。不保存图片：--no-save_images。
+
+# ==================== 2. 自动生成目录名 ====================
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SRC_DIR="$SCRIPT_DIR/src"
+
+DRY_RUN=0
+case "${1:-}" in
+  "") ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  *) echo "用法：bash $0 [--dry-run]" >&2; exit 1 ;;
+esac
+if (( $# != 0 )); then
+  echo "用法：bash $0 [--dry-run]" >&2
+  exit 1
+fi
+
+if [[ -z "$MODEL_TAG" ]]; then
+  MODEL_TAG="$(printf '%s' "$MODEL_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' |
+    sed -E 's/^gemma-([0-9])/gemma\1/; s/[^a-z0-9]+/_/g; s/^_+//; s/_+$//')"
+fi
+for TAG in "$MODEL_TAG" "$RUN_TAG"; do
+  if [[ ! "$TAG" =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then
+    echo "MODEL_TAG 和 RUN_TAG 只能包含小写字母、数字、下划线、点和短横线，且以字母或数字开头。" >&2
+    exit 1
+  fi
+done
+case "$AGENT_POLICY" in
+  legacy|autonomous|agenda) ;;
+  *) echo "不支持的 AGENT_POLICY：$AGENT_POLICY" >&2; exit 1 ;;
+esac
+case "$EVAL_VERSION" in
+  augment|official|aug_recalc|offic_recalc) ;;
+  *) echo "不支持的 EVAL_VERSION：$EVAL_VERSION" >&2; exit 1 ;;
+esac
+if (( ${#DATASETS[@]} == 0 )); then
+  echo "请在 DATASETS 中至少选择一个数据集。" >&2
+  exit 1
+fi
+
+# 在开始实验前检查所有名称，spreadsheet_400 与 verified 是同一数据集。
+declare -A SEEN_DATASETS=()
+for DATASET in "${DATASETS[@]}"; do
+  case "$DATASET" in
+    realhit|spreadsheet|verified) ;;
+    spreadsheet_400) DATASET="verified" ;;
+    *) echo "不支持的数据集：$DATASET" >&2; exit 1 ;;
+  esac
+  if [[ -n "${SEEN_DATASETS[$DATASET]:-}" ]]; then
+    echo "重复选择了数据集：$DATASET" >&2
+    exit 1
+  fi
+  SEEN_DATASETS[$DATASET]=1
+done
+
+# ==================== 3. 按选择依次运行 ====================
+
+cd "$SRC_DIR"
+for DATASET in "${DATASETS[@]}"; do
+  case "$DATASET" in
+    realhit) PREFIX="realhitbench_2384" ;;
+    spreadsheet) PREFIX="spreadsheetbench_all912" ;;
+    verified|spreadsheet_400) PREFIX="spreadsheetbench_verified400" ;;
+  esac
+  RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}__${RUN_TAG}"
+
+  if [[ "$DATASET" == "realhit" ]]; then
+    COMMAND=("$PYTHON_BIN" -u realhit.py "${COMMON_ARGS[@]}" --run_name "$RUN_NAME")
+  else
+    COMMAND=("$PYTHON_BIN" -u spreadsheet.py "${COMMON_ARGS[@]}"
+      --dataset "$DATASET" --eval_version "$EVAL_VERSION" --run_name "$RUN_NAME")
+  fi
+
+  printf '\n数据集：%s\n模型：%s\n结果目录：%s/outs/%s\n' "$DATASET" "$MODEL_NAME" "$SRC_DIR" "$RUN_NAME"
+  if (( DRY_RUN )); then
+    # 预览参数时隐藏 key；实际执行仍使用原始参数。
+    HIDE_NEXT=0
+    for ARG in "${COMMAND[@]}"; do
+      if (( HIDE_NEXT )); then
+        printf '%q ' '<hidden>'
+        HIDE_NEXT=0
+      else
+        printf '%q ' "$ARG"
+        if [[ "$ARG" == "--api_key" ]]; then HIDE_NEXT=1; fi
+      fi
+    done
+    printf '\n'
+  else
+    # 某条命令以非零状态退出时停止，后续数据集不再启动。
+    "${COMMAND[@]}"
+  fi
+done
