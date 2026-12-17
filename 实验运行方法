@@ -4,9 +4,8 @@ cd SpreadsheetAgent-single-agent
 bash src/code_exec_docker/start_jupyter_server.sh
 
 # 2、启动截图服务
-cd SpreadsheetAgent-single-agentsrc/core
+cd SpreadsheetAgent-single-agent/src/core
 python excel2image_linux.py
-
 
 
 # Baseline
