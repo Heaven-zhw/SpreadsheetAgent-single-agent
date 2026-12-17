@@ -5,6 +5,8 @@ import traceback
 import tempfile
 import re
 import time
+import shutil
+from pathlib import Path
 
 
 class ScreenshotServiceUnavailable(RuntimeError):
@@ -183,7 +185,13 @@ def execute_python(arguments, **kwargs):
         if not client:
             raise ValueError("Client is required to execute Python code.")
         code = arguments['code']
+        mode = kwargs.get('grounding_mode', 'off')
+        if mode != 'off':
+            from .sheet_ground import inject_grounding, collect_bindings
+            code = inject_grounding(code, mode)
         exec_result = client.execute(code)
+        if mode != 'off':
+            exec_result = collect_bindings(exec_result, kwargs.get('events', []), 'exploration')
     except Exception as e:
         exec_result = traceback.format_exc()
     raw_result = str(exec_result)
@@ -283,6 +291,18 @@ def get_excel_image(path, sheet_name, _range=None, url='127.0.0.1:8007'):
 # Get the repository directory
 repo_dir = os.path.abspath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+def stage_workbook(source, folder):
+    """Copy only a workbook, never its sibling answers, structures or other cases."""
+    source, folder = Path(source), Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    # The executor may run under a different UID.
+    folder.chmod(0o755)
+    target = folder / source.name
+    shutil.copy2(source, target)
+    target.chmod(0o644)
+    return target
+
+
 def resolve_tool_path(path, mount_dir):
     """Resolve only an explicitly mounted input/output path."""
     from pathlib import Path
@@ -313,7 +333,7 @@ read_excel_region_tool = {
 
 
 def read_excel_region(arguments, **kwargs):
-    """Raw cells only: no inferred headers, task solution or reference lookup."""
+    """Read exact cells with optional bounded local hints."""
     from openpyxl import load_workbook
     from openpyxl.utils.cell import range_boundaries, get_column_letter
     arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
@@ -382,6 +402,11 @@ def read_excel_region(arguments, **kwargs):
                       merge_anchors=merge_anchors,
                       note='Each row starts with its Excel row number. Columns are Excel letters, NOT data headers. '
                            'null/omitted rows are blank. Formulas are shown as formulas.')
+        if kwargs.get('enable_region_probe') and area:
+            from .region_probe import region_probe
+            hints = region_probe(sheet, (left, top, right, bottom), merge_anchors)
+            if hints:
+                result['region_probe'] = hints
         return dict(role='tool', content=json.dumps(result, ensure_ascii=False, default=str, separators=(',', ':')),
                     raw_output=json.dumps(dict(cells=cells), ensure_ascii=False, default=str))
     finally:

@@ -2,6 +2,8 @@
 import os
 import re
 import traceback
+from tempfile import TemporaryDirectory
+from ..utils import stage_workbook
 
 from .spreadsheet_augment import compare_workbooks, compare_cell_value
 from .spreadsheet_modes import score_workbooks, evaluation_environment
@@ -21,6 +23,7 @@ def run_solution_one_data(data, client, runs_name, *, eval_version='augment', ca
     data['test_cases'] = cases
     for case_index, case in enumerate(cases):
         execution_error = None
+        staged = None
         try:
             input_file = case['input_file']
             output_file = case['output_file']
@@ -39,14 +42,21 @@ def run_solution_one_data(data, client, runs_name, *, eval_version='augment', ca
                     from ..client import ClientJupyterKernel
                     Path(output_dir).mkdir(parents=True, exist_ok=True)
                     Path(output_dir).chmod(0o777)
+                    input_dir = Path(data['real_dir']).resolve()
+                    if data.get('isolated_inputs'):
+                        staged = TemporaryDirectory()
+                        input_dir = stage_workbook(input_dir / input_file, staged.name).parent
                     execution_client = ClientJupyterKernel(data['code_exec_url'], {
-                        str(Path(data['real_dir']).resolve()): '/mnt/data/input',
+                        str(input_dir): '/mnt/data/input',
                         str(Path(output_dir).resolve()): '/mnt/data/output'})
                 try:
                     execution = execution_client.execute(local_solution)
                 finally:
                     if data.get('fresh_test_kernel'):
                         execution_client.close()
+                if data.get('grounding_mode', 'off') != 'off':
+                    from ..sheet_ground import collect_bindings
+                    execution = collect_bindings(execution, data['events'], f'formal_{case_index + 1}')
                 data['execution_results'].append(execution)
                 if isinstance(execution, str) and ('Traceback (most recent call last)' in execution
                                                    or re.search(r'\bTraceback\b.*\(most recent call last\)', execution)):
@@ -61,6 +71,9 @@ def run_solution_one_data(data, client, runs_name, *, eval_version='augment', ca
         except Exception:
             execution_error = traceback.format_exc()
             failed_cases[case_index] = execution_error
+        finally:
+            if staged:
+                staged.cleanup()
         data['execution_errors'].append(execution_error)
     def score(shared):
         result = score_workbooks(data, output_dir, eval_version=eval_version,

@@ -14,12 +14,14 @@ venv/
 /src/data/
 /src/data.tar.xz
 
+
 # 实验输出
 /src/outs/*
 
 # 分析产物
 /src/single_error_analysis/
 *.log
+/tests/
 
 # 编辑器及系统文件
 .vscode/

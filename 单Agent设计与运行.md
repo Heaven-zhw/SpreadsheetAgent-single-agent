@@ -1,6 +1,6 @@
 # 单 Agent 设计与运行
 
-更新日期：2026-12-14。本文以当前代码为准，项目路径为 `/mnt/data/zhw/SpreadsheetAgent-single-agent`。如果第一次接触这个项目，先读第1–4节了解流程，再按第5–6节运行，最后通过第7节查看结果。
+更新日期：2026-12-17。本文以当前代码为准，项目路径为 `/data5/hanwen/SpreadsheetAgent-single-agent`。如果第一次接触这个项目，先读第1–4节了解流程，再按第5–6节运行，最后通过第7节查看结果。
 
 ## 1. 这个项目做什么
 
@@ -34,8 +34,8 @@
 |---|---|---|
 | 截图 | Windows Excel服务 + SSH反向隧道 | Linux本机LibreOffice截图服务，端口18007 |
 | Python执行 | 旧机器虚拟环境、18085等端口 | `conda activate spreadsheetagent`，通过启动脚本监听18087，代码仍在Docker执行 |
-| 输入文件 | 复制到agent_inputs/evaluation_inputs | 直接挂载原始数据目录 |
-| Excel输出 | 试跑、正式执行和最终输出多层复制 | 直接写入本次运行的spreadsheet/ |
+| 输入文件 | 复制到agent_inputs/evaluation_inputs | 默认直接挂载原始数据目录，SpreadsheetBench 开启任一新增功能后只挂载当前输入副本 |
+| Excel输出 | 试跑、正式执行和最终输出多层复制 | 默认写入本次运行的 spreadsheet/，开启新功能时只保留正式输出 |
 | Verified范围 | 遵循exclude，评398题 | 完整400题，exclude仅保留注释 |
 | SpreadsheetBench评分 | 单一旧比较器，部分目标引用被修订 | 四种显式模式，默认augment，保留发布的原始引用字段 |
 | 运行记录 | manifest、checkpoint、progress、独立trace | config.json、精简JSONL、逐题评分、汇总评分，以及可选图片和最终Excel |
@@ -65,6 +65,34 @@
 - 模型客户端依赖服务提供 `/tokenize`，按实际上下文容量分配输出预算。4096是默认单次输出上限，不是固定的总上下文长度。
 
 Linux图片由“区域复制到临时工作簿 → LibreOffice导出PDF → 转PNG”产生，与Windows Excel原生截图可能存在字体、布局、公式显示和条件格式差异。这里的临时渲染文件会清理，不是长期保存的输入副本。
+
+### 可选的局部探测与表头定位
+
+三个新开关默认全部关闭，可与任一策略组合。关闭后沿用原系统提示、工具结果和提交方式。感知与定位均由程序完成，不需要额外模型请求。
+
+- `--enable_region_probe` 让区域读取在有线索时增加 `region_probe`。重复文本最多 6 组，每组最多 6 个坐标。可能的合计标签最多 8 个。静态样式只列出有差异的字段，最多 4 组，每组最多 3 个坐标。重复记录也可能出现，模型要结合已有的 `merged_ranges`、`merge_anchors` 判断其是否为表头。边界不清时扩大局部读取，合并归属看 LaTeX，颜色、缩进等视觉语义看局部截图并用 Python 核对。
+- `--grounding_mode off` 保留原始 Python 环境。`header` 仅在一行或一列表头中匹配一个名称，允许指定数据区间。`hierarchical` 根据工作簿合并锚点恢复层级路径，支持标签排除。两种模式都保留 `ws.cell()` 等自由操作。
+- `--enable_execution_verification` 仅用于 SpreadsheetBench，处理方法见第 4 节。
+
+模型负责选择工作表、表头矩形、语义路径和数据范围。在普通 openpyxl 工作表上先定位再编辑。以下示例中的 `ws` 来自当前输入，坐标和标签须按任务选择。
+
+```python
+# header 或 hierarchical 均可用
+cells = bind_cells(ws, "C4:F4", "收入", (5, 20))
+
+# hierarchical，按列定位，排除 B 列标记的小计和合计
+cells = bind_cells(ws, headers="C3:F4", path=["2024", "实际收入"],
+                   span=(5, 20), skip=(2, ["小计", "合计"]))
+result = sum(c.value for c in cells if isinstance(c.value, (int, float)))
+
+# 按行定位，返回目标行 C 至 H 列的单元格，按第 1 行的标签过滤
+cells = bind_cells(ws, "A3:B10", ["华东", "收入"], (3, 8),
+                   axis="row", skip=(1, ["合计"]))
+```
+
+默认 `axis="column"`。下标从 1 开始，`span` 含两端，省略时从表头后第一个位置延伸到已用范围末端。路径按从上到下或从左到右的顺序匹配到末级，可省略最外层。标签比较统一大小写和空白。只有真实合并区域传播锚点文本。零匹配或多匹配抛出 `ValueError`，给出候选位置与表头样例，最多 8 项。应重新检查局部表头并修正路径或缩小选区。
+
+每次探索代码和独立提交程序都自动加入相同的辅助函数定义，无需在容器内导入项目包。保存的 `solution` 含定义，正式执行只按原规则替换文件名。每份输入都重新计算坐标，表头移动到给定矩形外时仍需模型编写动态范围逻辑。
 
 ### 三种策略是什么
 
@@ -101,13 +129,19 @@ Linux图片由“区域复制到临时工作簿 → LibreOffice导出PDF → 转
     → stdout或异常返回主模型
 ```
 
-SpreadsheetBench按基线方式将原始题目目录挂载为 `/mnt/data/input`，将本次运行的 `spreadsheet/` 挂载为 `/mnt/data/output`；RealHiT挂载原始 `data/realhit/`。这些是原路径的映射，不是复制文件。Docker挂载沿用基线读写方式；模型程序应按任务提示读input、将结果另存到output。
+默认沿用原目录挂载，SpreadsheetBench 题目目录映射到 `/mnt/data/input`，本次运行的 `spreadsheet/` 映射到 `/mnt/data/output`。RealHiT 沿用 `data/realhit/` 挂载。原始挂载为读写模式，同目录文件可能可见。程序只能使用指定输入并将结果另存到输出路径。
 
-离线评测器从原数据目录读取标答，和模型输出比较。题目目录中标答文件可见不等于流程主动读取它：正常求解提示指定输入文件，标答比较发生在评测器中，不把分数回传给模型继续解题。
+SpreadsheetBench 开启任一新功能后，探索、每次试运行和各正式用例分别使用仅含当前输入的临时目录。容器内的输入输出路径保持一致。探索和试运行的输出也放在独立临时目录，只有正式结果写入本次运行的 spreadsheet/。临时目录会自动清理，日志中的临时挂载路径仅用于追踪。配置文件对工作簿的哈希统计只包含输入，标答工作簿由正式评分器读取。
 
 ### 两类任务怎样结束
 
-**SpreadsheetBench：** 模型提交完整独立Python程序 → 在第一份已见输入上用新内核试执行 → 若报错，把运行错误返回同一会话修改 → 接受提交后，用同一程序分别处理正式用例 → 离线评分。每个正式用例使用新内核，避免依赖探索变量。正式执行前清除同名旧输出，防止把试跑文件误当正式结果。
+**SpreadsheetBench** 的完整流程如下。
+
+1. 模型根据问题和预览调用局部工具，在同一会话中确认表头、边界和记录，提交独立 Python 程序。
+2. 在新内核对已观察输入试运行，检查 Python 错误和输出 XLSX。普通运行错误仍按原流程修复。
+3. 启用审计时，`audit_trial` 只比较该输入和试运行输出。沿用区域解析器，支持多表、多区域、带逗号表名和整行整列。扫描实际存储的单元格，重叠区域只计一次，统计值或静态样式发生变化的区域内外单元格，记录样例坐标、未触及区域、新 Excel 错误值及被删工作表。
+4. 明确的工作表缺失、意外删表、新错误值，或普通写入仅发生在目标外，会返回具体报告。同一 Agent 在下一轮有一次完整重提机会，必要时可超出 `max_turns` 一轮。重提仍失败则结束该题，不进入正式评分。清空、删除、格式调整等根据指令保守处理。区域无法解析、未变化、目标在已用范围之外、目标内外同时修改等情况仅记录警告。审计不重算公式，不做图像差分，不使用额外模型，无法证明数值语义正确。
+5. 接受提交后先清理旧输出，再用每例独立的新内核执行保存的程序。最后按原评测口径评分，正式用例的结果和分数都不会反馈给模型。
 
 原始912每题固定三个用例；Verified每题一个用例。Soft是用例通过率，Hard是全部用例通过。缺失输出和失败用例保留在分母。
 
@@ -130,19 +164,19 @@ SpreadsheetBench按基线方式将原始题目目录挂载为 `/mnt/data/input`�
 
 标答始终读取原缓存，不重算、不按题号修订引用。augment当前修订标记是 `augment_fill_merge_20261213`：填充按类型比较有效颜色，兼容Office整行/整列合并写法。它仍只检查基础静态样式，不能据此宣称完整验证动态条件格式。
 
-两个重算模式共用 `recalc_spreadsheet/`，不覆盖原 `spreadsheet/`。普通augment/official不需要Office；重算模式要求LibreOffice7.5+，本机 `src/recalc_config.json` 已配置26.8.3.1，可用 `--eval_soffice PATH`覆盖。后者与Linux截图服务的Office选择是两个配置入口。
+两个重算模式共用 `recalc_spreadsheet/`，不覆盖原 `spreadsheet/`。普通augment/official不需要Office；重算模式要求LibreOffice7.5+，可通过 `src/recalc_config.json` 配置，也可用 `--eval_soffice PATH`覆盖。后者与Linux截图服务的Office选择是两个配置入口。
 
 具体可移植规则见基线目录的 [augment口径](../table_baselines/SpreadsheetAgent/SpreadsheetBench_augment评测口径.md) 和 [aug_recalc口径](../table_baselines/SpreadsheetAgent/SpreadsheetBench_aug_recalc评测口径.md)。
 
 ## 5. 启动服务：两个终端分别运行
 
-以下是本机命令。若conda命令尚未初始化，先执行 `source /mnt/data/zhw/miniconda3/etc/profile.d/conda.sh`。
+以下是本机命令。若conda命令尚未初始化，先执行 `source "$(conda info --base)/etc/profile.d/conda.sh"`。
 
 ### 终端A：截图服务
 
 ```bash
 conda activate spreadsheetagent
-cd /mnt/data/zhw/SpreadsheetAgent-single-agent/src
+cd /data5/hanwen/SpreadsheetAgent-single-agent/src
 python -u core/excel2image_linux.py --host 127.0.0.1 --port 18007 --dpi 200
 ```
 
@@ -150,7 +184,7 @@ python -u core/excel2image_linux.py --host 127.0.0.1 --port 18007 --dpi 200
 
 ```bash
 conda activate spreadsheetagent
-cd /mnt/data/zhw/SpreadsheetAgent-single-agent/src/code_exec_docker
+cd /data5/hanwen/SpreadsheetAgent-single-agent/src/code_exec_docker
 bash start_jupyter_server.sh
 ```
 
@@ -168,7 +202,7 @@ bash start_jupyter_server.sh
 
 ```bash
 conda activate spreadsheetagent
-cd /mnt/data/zhw/SpreadsheetAgent-single-agent/src
+cd /data5/hanwen/SpreadsheetAgent-single-agent/src
 
 export no_proxy='127.0.0.1,localhost,10.26.35.37'
 
@@ -246,7 +280,33 @@ python -u spreadsheet.py "${COMMON_ARGS[@]}" \
   --run_name "debug_verified__gemma4_12b_it__legacy__${RUN_TAG}"
 ```
 
-### 6.3 只重评已有Excel，不重新调用模型
+### 6.3 消融实验
+
+在项目根目录使用以下命令预览 Verified 配置。去掉 `--dry-run` 才会启动推理。两个启动脚本都接受相同环境变量。脚本默认策略为 legacy，可在命令前指定 `AGENT_POLICY=autonomous` 或 `AGENT_POLICY=agenda`。比较时固定模型、策略、任务集、轮数和评分模式。
+
+```bash
+bash run_single_agent.sh --dry-run
+ENABLE_REGION_PROBE=1 bash run_single_agent.sh --dry-run
+GROUNDING_MODE=header bash run_single_agent.sh --dry-run
+GROUNDING_MODE=hierarchical bash run_single_agent.sh --dry-run
+ENABLE_EXECUTION_VERIFICATION=1 bash run_single_agent.sh --dry-run
+ENABLE_REGION_PROBE=1 GROUNDING_MODE=hierarchical bash run_single_agent.sh --dry-run
+ENABLE_REGION_PROBE=1 GROUNDING_MODE=hierarchical ENABLE_EXECUTION_VERIFICATION=1 bash run_single_agent.sh --dry-run
+```
+
+脚本自动把已开启的 `probe`、`header` 或 `hierarchical`、`audit` 写入目录标签。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。RealHiT 保留原答案格式，忽略执行审计。
+
+```bash
+python -u spreadsheet.py "${COMMON_ARGS[@]}" --dataset verified --task_ids 105-24 \
+  --enable_region_probe --grounding_mode hierarchical --enable_execution_verification \
+  --run_name "debug_verified__legacy__probe__hierarchical__audit__${RUN_TAG}"
+python -u realhit.py "${COMMON_ARGS[@]}" --enable_region_probe --grounding_mode hierarchical \
+  --run_name "realhitbench_2384__legacy__probe__hierarchical__${RUN_TAG}"
+```
+
+在项目根目录执行 `python -m unittest discover -s tests -p 'test_grounding.py' -v` 可用合成工作簿验证功能，无需模型或 Docker 服务。
+
+### 6.4 只重评已有Excel，不重新调用模型
 
 只读重评不依赖截图和Python执行服务，也不执行保存的solution。完成推理后，能用同一批最终Excel比较不同评测模式。
 
@@ -300,6 +360,18 @@ src/outs/<run_name>/
 
 completed表示求解/执行流程完成，不代表答对；正确性看具体指标。出现blocked_services通常表示还没通过服务预检，可先看config.json中的error。JSONL随单题完成写入，最后按数据顺序整理；异常中断时可能只保留部分已完成记录，不能把部分结果冒充全量。
 
+### 每题实验统计
+
+`config.json` 保存生效的开关与系统提示。JSONL 的 `experiment_metrics` 汇总每题数据，RealHiT 结构题合并原表与交换表，分会话详情保留在 `runs[].events`。
+
+| 字段 | 统计口径 |
+|---|---|
+| `tool_calls` | 各工具请求次数，含提交和失败请求 |
+| `tokens`、`tokens_by_action` | 服务返回的输入、输出和总 Token，按请求轮次归属。多工具同轮计入 multiple，无工具计入 no_tool，缺少 usage 的轮次计入 missing_usage |
+| `bind_cells`、`binding_failures` | 探索、试运行和各正式用例分别统计调用、成功、冲突，按原因汇总失败。依据内核返回的输出标记统计，超时或重定向标准输出可能漏记 |
+| `audit_anomalies` | 汇总警告和错误类型，详情见 trial_audit 事件 |
+| `repair_attempts`、`repair_results` | 审计触发次数及重提是否通过试运行，正式得分另计 |
+
 ### 保存的日志会截断，模型实际输入不因此改变
 
 - 原问题、路径、目标区域和输出约束完整保留；用户提示中的表格预览最多约2000字符。
@@ -328,6 +400,9 @@ completed表示求解/执行流程完成，不代表答对；正确性看具体�
 |---|---|
 | [src/core/solver/spreadsheet.py](src/core/solver/spreadsheet.py) | 一题电子表格任务：构造提示、挂载、提交试跑、正式执行和评分 |
 | [src/core/solver/single_agent.py](src/core/solver/single_agent.py) | 主模型工具循环、三种策略、提交条件、预检和参数 |
+| [src/core/region_probe.py](src/core/region_probe.py) | 局部重复文本、样式差异和可能的合计标签 |
+| [src/core/sheet_ground.py](src/core/sheet_ground.py) | 行列定位、辅助函数源码注入及调用统计 |
+| [src/core/trial_audit.py](src/core/trial_audit.py) | 试运行变化检查和异常分类 |
 | [src/core/utils.py](src/core/utils.py) | 模型HTTP请求、上下文预算、原值/Python/图像/LaTeX工具 |
 | [src/core/solver/realhit.py](src/core/solver/realhit.py) | 问答提示、答案解析、原表/swap会话及QA评分 |
 | [src/core/datasets.py](src/core/datasets.py) | 912/400元数据和用例路径适配，不创建数据副本 |

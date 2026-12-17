@@ -1,5 +1,6 @@
 """Compact on-disk experiment records; never mutate the live model conversation."""
 import base64
+from collections import Counter
 import hashlib
 import io
 import json
@@ -109,6 +110,38 @@ def _image(block, out_dir, save_images):
     return dict(block, image_url=dict(info, url=str(relative), storage='relative_artifact', sha256=digest))
 
 
+def experiment_metrics(events):
+    """Count each response once, even if it requested multiple tools."""
+    tools, tokens, failures, anomalies, repairs = (Counter() for _ in range(5))
+    stages, tool_tokens = {}, {}
+    missing_usage = 0
+    for event in events:
+        if event.get('name'):
+            tools[event['name']] += 1
+        if 'usage' in event:
+            usage = event['usage'] or {}
+            if not usage:
+                missing_usage += 1
+            calls = (event.get('tool_names') or [])
+            bucket = calls[0] if len(calls) == 1 else ('multiple' if calls else 'no_tool')
+            for key in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                if isinstance(usage.get(key), int):
+                    tokens[key] += usage[key]
+                    tool_tokens.setdefault(bucket, Counter())[key] += usage[key]
+        kind = event.get('kind')
+        if kind == 'bind_cells':
+            stages.setdefault(event['stage'], Counter()).update(
+                {k: event[k] for k in ('calls', 'successes', 'conflicts')})
+            failures.update(event['failures'])
+        elif kind == 'trial_audit':
+            anomalies.update(event['warnings'] + event['errors'])
+        elif kind == 'audit_repair':
+            repairs[event['status']] += 1
+    return dict(tool_calls=tools, tokens=tokens, tokens_by_action=tool_tokens, missing_usage=missing_usage,
+                bind_cells=stages, binding_failures=failures, audit_anomalies=anomalies,
+                repair_attempts=sum(repairs.values()), repair_results=repairs)
+
+
 def compact_record(record, out_dir, save_images=True):
     # Copy before editing; the model and evaluator keep their original data.
     result = dict(record)
@@ -170,6 +203,9 @@ def compact_record(record, out_dir, save_images=True):
     else:
         result['messages'] = messages(result.get('messages', []))
         result['events'] = events(result.get('events', []), result.get('messages', []))
+    conversations = result.get('runs') or [result]
+    result['experiment_metrics'] = experiment_metrics(
+        event for run in conversations for event in run.get('events', []))
     if 'execution_results' in result:
         result['execution_results'] = [clip(str(v)) for v in result['execution_results']]
     for key in ('COT', 'FinalAnswer', 'ProcessedAnswer'):

@@ -11,14 +11,19 @@ MODEL_URL="http://10.26.35.37:33374/v1"
 # MODEL_URL="http://10.26.35.37:33370/v1"
 
 
-AGENT_POLICY="legacy"  # legacy / autonomous / agenda
+AGENT_POLICY="${AGENT_POLICY:-legacy}"  # legacy / autonomous / agenda
+
+# 独立开关，可在运行命令前设置同名环境变量。
+ENABLE_REGION_PROBE="${ENABLE_REGION_PROBE:-0}"
+GROUNDING_MODE="${GROUNDING_MODE:-off}"
+ENABLE_EXECUTION_VERIFICATION="${ENABLE_EXECUTION_VERIFICATION:-0}"
 
 # 按数组顺序依次运行；只跑一项或两项时，删除不需要的名称。
 # realhit     = RealHiTBench，2384题
 # spreadsheet = SpreadsheetBench，原始912题
 # verified    = SpreadsheetBench Verified，完整400题
-# DATASETS=(realhit spreadsheet verified)
-DATASETS=(realhit spreadsheet)
+DATASETS=(realhit spreadsheet verified)
+# DATASETS=(realhit spreadsheet)
 # DATASETS=(verified)
 
 # 只用于 SpreadsheetBench，RealHiT 不传这个参数。
@@ -78,6 +83,23 @@ case "$AGENT_POLICY" in
   legacy|autonomous|agenda) ;;
   *) echo "不支持的 AGENT_POLICY：$AGENT_POLICY" >&2; exit 1 ;;
 esac
+case "$GROUNDING_MODE" in
+  off|header|hierarchical) ;;
+  *) echo "GROUNDING_MODE 仅支持 off/header/hierarchical" >&2; exit 1 ;;
+esac
+if [[ ! "$ENABLE_REGION_PROBE$ENABLE_EXECUTION_VERIFICATION" =~ ^[01][01]$ ]]; then
+  echo "功能开关仅支持 0 或 1" >&2
+  exit 1
+fi
+FEATURE_TAG=""
+if [[ "$ENABLE_REGION_PROBE" == 1 ]]; then
+  COMMON_ARGS+=(--enable_region_probe)
+  FEATURE_TAG+="__probe"
+fi
+if [[ "$GROUNDING_MODE" != off ]]; then
+  COMMON_ARGS+=(--grounding_mode "$GROUNDING_MODE")
+  FEATURE_TAG+="__${GROUNDING_MODE}"
+fi
 case "$EVAL_VERSION" in
   augment|official|aug_recalc|offic_recalc) ;;
   *) echo "不支持的 EVAL_VERSION：$EVAL_VERSION" >&2; exit 1 ;;
@@ -111,13 +133,19 @@ for DATASET in "${DATASETS[@]}"; do
     spreadsheet) PREFIX="spreadsheetbench_all912" ;;
     verified|spreadsheet_400) PREFIX="spreadsheetbench_verified400" ;;
   esac
-  RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}__${RUN_TAG}"
+  EXTRA_ARGS=()
+  TAG="$FEATURE_TAG"
+  if [[ "$DATASET" != realhit && "$ENABLE_EXECUTION_VERIFICATION" == 1 ]]; then
+    EXTRA_ARGS+=(--enable_execution_verification)
+    TAG+="__audit"
+  fi
+  RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}${TAG}__${RUN_TAG}"
 
   if [[ "$DATASET" == "realhit" ]]; then
     COMMAND=("$PYTHON_BIN" -u realhit.py "${COMMON_ARGS[@]}" --run_name "$RUN_NAME")
   else
     COMMAND=("$PYTHON_BIN" -u spreadsheet.py "${COMMON_ARGS[@]}"
-      --dataset "$DATASET" --eval_version "$EVAL_VERSION" --run_name "$RUN_NAME")
+      "${EXTRA_ARGS[@]}" --dataset "$DATASET" --eval_version "$EVAL_VERSION" --run_name "$RUN_NAME")
   fi
 
   printf '\n数据集：%s\n模型：%s\n结果目录：%s/outs/%s\n' "$DATASET" "$MODEL_NAME" "$SRC_DIR" "$RUN_NAME"

@@ -1,0 +1,40 @@
+# 1、启动程序执行服务
+conda activate spreadsheetagent
+cd SpreadsheetAgent-single-agent
+bash src/code_exec_docker/start_jupyter_server.sh
+
+# 2、启动截图服务
+cd SpreadsheetAgent-single-agentsrc/core
+python excel2image_linux.py
+
+
+
+# Baseline
+bash run_single_agent.sh
+
+# A：增强区域感知
+ENABLE_REGION_PROBE=1 \
+bash run_single_agent.sh
+
+# B：普通表头定位
+GROUNDING_MODE=header \
+bash run_single_agent.sh
+
+# C：多级表头定位
+GROUNDING_MODE=hierarchical \
+bash run_single_agent.sh
+
+# D：执行验证
+ENABLE_EXECUTION_VERIFICATION=1 \
+bash run_single_agent.sh
+
+# E：区域感知 + 多级定位
+ENABLE_REGION_PROBE=1 \
+GROUNDING_MODE=hierarchical \
+bash run_single_agent.sh
+
+# Full：完整方法
+ENABLE_REGION_PROBE=1 \
+GROUNDING_MODE=hierarchical \
+ENABLE_EXECUTION_VERIFICATION=1 \
+bash run_single_agent.sh

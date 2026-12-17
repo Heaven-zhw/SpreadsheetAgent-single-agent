@@ -1,14 +1,19 @@
 """SpreadsheetBench specialization of the question-driven single agent."""
 import ast
+import json
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 import traceback
 import zipfile
 
 from ..client import ClientJupyterKernel, extract_code
-from ..utils import python_execution_failed, concise_python_output, ScreenshotServiceUnavailable
+from ..utils import python_execution_failed, concise_python_output, ScreenshotServiceUnavailable, stage_workbook
 from ..eval.spreadsheet import run_solution_one_data
 from ..eval.spreadsheet_modes import VERSIONS
 from .single_agent import SingleAgent, workbook_overview
+from ..sheet_ground import inject_grounding, collect_bindings
+from ..trial_audit import audit_trial, TrialMismatch
 
 
 TASK_PROMPT = '''Complete the following spreadsheet task.
@@ -40,6 +45,15 @@ to offline evaluation.
 '''
 
 
+def _mounts(stack, source, output_dir, isolated):
+    if isolated:
+        folder = stack.enter_context(tempfile.TemporaryDirectory())
+        source = stage_workbook(source, folder)
+        output_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        output_dir.chmod(0o777)
+    return {str(source.parent): '/mnt/data/input', str(output_dir): '/mnt/data/output'}, output_dir
+
+
 class SpreadSheetSolver:
     def __init__(self, **kwargs):
         self.agent = SingleAgent(**kwargs)
@@ -52,38 +66,56 @@ class SpreadSheetSolver:
 
     def __call__(self, data):
         data.update(messages=[], events=[], solution=None, error=None, status='running')
+        staging = ExitStack()
         try:
             source_dir = Path(data['real_dir']).resolve()
             output_dir = (self.out / 'spreadsheet').resolve()
             output_dir.mkdir(parents=True, exist_ok=True)
             output_dir.chmod(0o777)
-            mounts = {str(source_dir): '/mnt/data/input', str(output_dir): '/mnt/data/output'}
+            mode = self.agent.grounding_mode
+            verify = self.agent.enable_execution_verification
+            isolated = verify or self.agent.enable_region_probe or mode != 'off'
+            source = source_dir / data['input_file']
+            if isolated:
+                data['isolated_inputs'] = True
+                data['grounding_mode'] = mode
+            mounts, _ = _mounts(staging, source, output_dir, isolated)
             data.update(mount_dir=mounts, output_dir=str(output_dir))
             prompt = TASK_PROMPT.format(**dict(data, answer_sheet=data.get('answer_sheet') or 'not specified',
                                                overview=workbook_overview(source_dir / data['input_file'])))
 
             def execute_submission(content):
-                code = extract_code(content)
+                code = inject_grounding(extract_code(content), mode)
                 ast.parse(code)
-                target = output_dir / data['output_file']
-                target.unlink(missing_ok=True)
-                # Execute the actual submitted program on the observed input only,
-                # with a fresh kernel so exploratory variables cannot hide a bug.
-                with ClientJupyterKernel(self.agent.code_exec_url, mounts) as submission_client:
-                    output = submission_client.execute(code)
-                if python_execution_failed(output):
-                    raise RuntimeError(concise_python_output(output, 1800))
-                if not zipfile.is_zipfile(target):
-                    raise RuntimeError('The submitted program did not create a valid output XLSX at the requested path')
-                return dict(output=output[-1800:], workbook=target.name)
+                # Keep temporary trial files out of offline scoring, even on failure.
+                with ExitStack() as trial:
+                    trial_mounts, trial_dir = _mounts(trial, source, output_dir, isolated)
+                    target = trial_dir / data['output_file']
+                    target.unlink(missing_ok=True)
+                    with ClientJupyterKernel(self.agent.code_exec_url, trial_mounts) as submission_client:
+                        output = submission_client.execute(code)
+                    if mode != 'off':
+                        output = collect_bindings(output, data['events'], 'trial')
+                    if python_execution_failed(output):
+                        raise RuntimeError(concise_python_output(output, 1800))
+                    if not zipfile.is_zipfile(target):
+                        raise RuntimeError('The submitted program did not create a valid output XLSX at the requested path')
+                    if verify:
+                        report = audit_trial(source, target, data['answer_position'],
+                                             data.get('answer_sheet'), data['instruction'])
+                        data['events'].append(dict(kind='trial_audit', **report))
+                        if report['errors']:
+                            raise TrialMismatch('Trial mismatch. Check the expected area and changed cells. '
+                                                + json.dumps(report, ensure_ascii=False))
+                    return dict(output=output[-1800:], workbook=target.name)
 
             response = self.agent.run(prompt, mounts, data['messages'], data['events'],
                                       None, submit=execute_submission,
                                       question=data['instruction'])
-            data['solution'] = extract_code(response)
+            data['solution'] = inject_grounding(extract_code(response), mode)
             ast.parse(data['solution'])
             # Fresh kernels keep exploratory variables out of formal execution;
-            # all kernels mount the original input and final output directories.
+            # the saved solution contains its own helper when enabled.
             data['fresh_test_kernel'] = True
             data['code_exec_url'] = self.agent.code_exec_url
             data = run_solution_one_data(data, None, self.suffix,
@@ -96,4 +128,6 @@ class SpreadSheetSolver:
             data.update(error=traceback.format_exc(), status='blocked_external_service')
         except Exception:
             data.update(error=traceback.format_exc(), status='failed')
+        finally:
+            staging.close()
         return data

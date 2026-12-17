@@ -5,7 +5,6 @@ import json
 import os
 import re
 from pathlib import Path
-import shutil
 
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter, range_boundaries
@@ -13,6 +12,8 @@ import requests
 
 from ..client import ClientJupyterKernel
 from .. import utils
+from ..utils import stage_workbook
+from ..trial_audit import TrialMismatch
 from .task_state import TaskState, TASK_UPDATE_SCHEMA
 
 
@@ -124,16 +125,6 @@ def required_views(question=None, observation=None):
     return needed
 
 
-def stage_workbook(source, folder):
-    """Copy only a workbook, never its sibling answers, structures or other cases."""
-    source, folder = Path(source), Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / source.name
-    shutil.copy2(source, target)
-    target.chmod(0o644)
-    return target
-
-
 def workbook_overview(path):
     """Bounded coordinate-labelled raw preview, with no inferred structure."""
     book = load_workbook(path, read_only=True, data_only=False)
@@ -154,6 +145,45 @@ def workbook_overview(path):
         book.close()
 
 
+def feature_options(args, dataset=None):
+    return dict(enable_region_probe=getattr(args, 'enable_region_probe', False),
+                grounding_mode=getattr(args, 'grounding_mode', 'off'),
+                enable_execution_verification=dataset != 'realhit' and
+                getattr(args, 'enable_execution_verification', False))
+
+
+def system_prompt_for(policy, enable_region_probe=False, grounding_mode='off',
+                      enable_execution_verification=False):
+    prompt = {'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT, 'agenda': AGENDA_PROMPT}[policy]
+    if enable_region_probe:
+        prompt += """
+Region hints sample repeated labels, style differences and possible totals. Verify their meaning.
+When boundaries or header ownership are unclear, expand local reads or inspect merged groups
+in LaTeX. Use a local screenshot for visual grouping and Python for precise styles.
+"""
+    if grounding_mode != 'off':
+        prompt += """
+bind_cells is predefined in Python and standalone submissions. Use a normal openpyxl worksheet
+before editing. Bind again on each input. It returns cells in an inclusive 1-based span.
+Default axis='column' returns rows down one column. For axis='row' span selects columns.
+If no unique match, inspect candidate coordinates and refine headers/path. Direct Python is allowed.
+"""
+        if grounding_mode == 'header':
+            prompt += """Use a single header level and name, e.g. cells = bind_cells(ws, 'C4:F4', 'Revenue', (5,20)).
+"""
+        else:
+            prompt += """Use a merged header path ending at the leaf, e.g.
+cells = bind_cells(ws, headers="C3:F4", path=["2024","实际收入"], span=(5,20), skip=(2,["小计","合计"]))
+Optional skip excludes exact labels in column 2 (row 2 for axis='row').
+"""
+    if enable_execution_verification:
+        prompt += """
+A local trial checks changed coordinates and new Excel errors. On a mismatch you have one
+targeted repair. Correct and resubmit the complete program using only the observed input.
+"""
+    return prompt
+
+
 class SingleAgent:
     def __init__(self, **kwargs):
         self.url = kwargs.get('url') or os.getenv('MODEL_API_URL', 'http://10.26.33.94:8881/v1')
@@ -168,7 +198,11 @@ class SingleAgent:
                                  max_tokens=kwargs.get('max_tokens', 4096),
                                  chat_template_kwargs={'enable_thinking': self.thinking},
                                  tool_choice='auto', parallel_tool_calls=False)
-        self.tools = TOOLS
+        self.enable_region_probe = kwargs.get('enable_region_probe', False)
+        self.grounding_mode = kwargs.get('grounding_mode', 'off')
+        if self.grounding_mode not in ('off', 'header', 'hierarchical'):
+            raise ValueError('Unknown grounding_mode')
+        self.enable_execution_verification = kwargs.get('enable_execution_verification', False)
         self.agent_policy = kwargs.get('agent_policy', 'agenda')
         if self.agent_policy not in ('legacy', 'autonomous', 'agenda'):
             raise ValueError('Unknown agent_policy')
@@ -184,8 +218,7 @@ class SingleAgent:
 
     def run(self, prompt, mount_dir, messages, events, trace_path, submit=None, question=None):
         """Mutate supplied trace lists so callers retain evidence on every failure."""
-        system_prompt = {'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT,
-                         'agenda': AGENDA_PROMPT}[self.agent_policy]
+        system_prompt = system_prompt_for(self.agent_policy, **feature_options(self, None if submit else 'realhit'))
         messages.extend([dict(role='system', content=system_prompt), dict(role='user', content=prompt)])
         agenda = TaskState() if self.agent_policy == 'agenda' else None
         client = ClientJupyterKernel(self.code_exec_url, mount_dir)
@@ -223,9 +256,21 @@ class SingleAgent:
                 state['task_state'] = agenda.snapshot()
             utils.save_json_atomic(state, trace_path)
 
+        repair = None
+
+        def trial_failed(error):
+            nonlocal repair
+            if isinstance(error, TrialMismatch) and repair is None:
+                repair = dict(kind='audit_repair', turn=turn + 1, status='failed')
+                events.append(repair)
+
         save('running')
         try:
-            for turn in range(1, self.max_turns + 1):
+            for turn in range(1, self.max_turns + 2):
+                if repair and turn > repair['turn']:
+                    break
+                if turn > self.max_turns and not repair:
+                    break
                 parameters = dict(self.model_params)
                 available_tools = [t for t in self.tools if t['function']['name'] != avoid_tool]
                 avoid_tool = None
@@ -234,7 +279,7 @@ class SingleAgent:
                     recover_generation = False
                 if turn == 1:
                     parameters['tool_choice'] = {'type': 'function', 'function': {'name': 'read_excel_region'}}
-                elif observed and turn > max(1, self.max_turns - 3):
+                elif repair or (observed and turn > max(1, self.max_turns - 3)):
                     # Reserve final turns for a complete submission and runtime repair.
                     name = missing_views()[0] if missing_views() else 'submit_result'
                     available_tools = [t for t in self.tools if t['function']['name'] != avoid_tool
@@ -253,7 +298,7 @@ class SingleAgent:
                         message = dict(message, _request_excluded=True)
                         messages.extend([message, dict(role='user', content=
                             'Tool protocol error: ' + str(error) + '. Call one listed tool with valid arguments.')])
-                        events.append(dict(turn=turn, status='error', protocol_error=str(error)))
+                        events.append(dict(turn=turn, status='error', protocol_error=str(error), usage=response.get('usage')))
                         save('running')
                         continue
                 if message.get('role') != 'assistant':
@@ -264,6 +309,8 @@ class SingleAgent:
                 messages.append(message)
                 events.append(dict(turn=turn, finish_reason=reason,
                                    protocol_recovery=recovery,
+                                   tool_names=[c.get('function', {}).get('name', 'unknown')
+                                               for c in message.get('tool_calls') or []],
                                    request_budget=response.get('request_budget'), usage=response.get('usage')))
                 save('running')
                 if (reason == 'length' and not message.get('tool_calls')
@@ -290,8 +337,11 @@ class SingleAgent:
                     if submit:
                         try:
                             execution = submit(content.strip())
+                            if repair:
+                                repair['status'] = 'succeeded'
                             events.append(dict(turn=turn, submission_execution=execution, status='ok'))
                         except Exception as error:
+                            trial_failed(error)
                             if agenda:
                                 agenda.update(dict(reopen=[dict(id='g0', reason='Submission execution failed: ' + str(error)[:250])]))
                             messages.append(dict(role='user', content='Submission execution failed on the input '
@@ -334,6 +384,8 @@ class SingleAgent:
                                 raise ValueError(evidence_reminder())
                             if submit:
                                 execution = submit(answer.strip())
+                                if repair:
+                                    repair['status'] = 'succeeded'
                                 event['submission_execution'] = execution
                             messages.append(dict(role='tool', tool_call_id=call['id'], content='Submission received.'))
                             events.append(dict(event, status='submitted'))
@@ -361,7 +413,9 @@ class SingleAgent:
                                              + '. Change the failing code/arguments instead of repeating it.')
                         invoked = True
                         result = FUNCTIONS[name](arguments, client=client, mount_dir=mount_dir,
-                                                 excel2image_url=self.excel2image_url)
+                                                 excel2image_url=self.excel2image_url,
+                                                 enable_region_probe=self.enable_region_probe,
+                                                 grounding_mode=self.grounding_mode, events=events)
                         raw_output = result.pop('raw_output', None)
                         image = result.pop('image_message', None)
                         if image:
@@ -428,6 +482,7 @@ class SingleAgent:
                         events.append(dict(event, status='blocked_external_service', error=str(error)))
                         raise
                     except Exception as error:
+                        trial_failed(error)
                         if agenda and name == 'submit_result':
                             agenda.update(dict(reopen=[dict(id='g0', reason='Submission failed: ' + str(error)[:250])]))
                         result = dict(role='tool', tool_call_id=call['id'],
@@ -449,6 +504,8 @@ class SingleAgent:
                 if agenda:
                     messages.append(dict(role='user', content=agenda.reminder()))
                 save('running')
+            if repair:
+                raise RuntimeError('Targeted trial repair failed, see submission feedback')
             raise RuntimeError(f'Tool loop reached its {self.max_turns}-turn limit without a final submission')
         except utils.ScreenshotServiceUnavailable:
             save('blocked_external_service')
@@ -472,6 +529,13 @@ def resolve_run_name(args, dataset=None):
         suffix = dataset + '_' + suffix
     if args.top_p != 1.0 or args.temperature != 0:
         suffix += f'_{args.top_p}_{args.temperature}'
+    features = feature_options(args, dataset)
+    if features['enable_region_probe']:
+        suffix += '_probe'
+    if features['grounding_mode'] != 'off':
+        suffix += '_' + features['grounding_mode']
+    if features['enable_execution_verification']:
+        suffix += '_audit'
     return suffix
 
 
@@ -480,6 +544,9 @@ def add_agent_arguments(parser):
     parser.add_argument('--api_key', help='Defaults to API_KEY; none/null disables authentication.')
     parser.add_argument('--run_name', help='Exact directory name under src/outs; overrides --suffix and automatic prefixes.')
     parser.add_argument('--agent_policy', choices=['legacy', 'autonomous', 'agenda'], default='agenda')
+    parser.add_argument('--enable_region_probe', action='store_true')
+    parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical'], default='off')
+    parser.add_argument('--enable_execution_verification', action='store_true', help='SpreadsheetBench only')
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--max_turns', type=int, default=20)
     parser.add_argument('--max_tokens', type=int, default=4096)
@@ -502,6 +569,7 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
     if min(workers, turns, tokens) < 1:
         raise ValueError('workers, max_turns and max_tokens must be positive')
     policy = getattr(args, 'agent_policy', 'agenda')
+    features = feature_options(args, dataset)
     source_root = Path(__file__).resolve().parents[2]
     data_root = Path(data_dir) if data_dir else source_root / 'data'
     metadata = data_root / {'verified': 'spreadsheet_400.json', 'spreadsheet_400': 'spreadsheet_400.json', 'spreadsheet': 'spreadsheet.json',
@@ -518,7 +586,6 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
         else:
             for case in task.get('test_cases', []):
                 paths.add(folder / case['input_file'])
-                paths.add(Path(case['answer_file']))
     files, missing = [], []
     for path in sorted(paths):
         if path.is_file():
@@ -537,7 +604,7 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
     config = dict(format_version=3,
                   model=utils.resolve_model_name(getattr(args, 'model_name', None)),
                   base_url=utils.api_base_url(getattr(args, 'url', os.getenv('MODEL_API_URL', 'http://10.26.33.94:8881/v1'))),
-                  parameters=dict(agent_policy=policy, workers=workers, max_turns=turns, max_tokens=tokens,
+                  parameters=dict(agent_policy=policy, **features, workers=workers, max_turns=turns, max_tokens=tokens,
                                   thinking=getattr(args, 'thinking', False), temperature=getattr(args, 'temperature', 0),
                                   top_p=getattr(args, 'top_p', 1), save_images=getattr(args, 'save_images', True),
                                   eval_version=getattr(args, 'eval_version', 'augment') if dataset != 'realhit' else None),
@@ -550,9 +617,12 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
                             files_sha256=hashlib.sha256(json.dumps(files).encode()).hexdigest()),
                   code=dict(files_sha256=implementation,
                             version=hashlib.sha256(json.dumps(implementation, sort_keys=True).encode()).hexdigest()),
-                  system_prompt={'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT, 'agenda': AGENDA_PROMPT}[policy],
+                  system_prompt=system_prompt_for(policy, **features),
                   log_policy=LOG_POLICY,
                   execution_policy='Original data directories mounted in Docker; fresh formal kernels; final outputs in spreadsheet/')
+    if dataset != 'realhit' and (features['enable_region_probe'] or features['grounding_mode'] != 'off'
+                                 or features['enable_execution_verification']):
+        config['execution_policy'] = 'Single staged input per kernel, temporary trial outputs, formal outputs in spreadsheet/'
     signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     target = Path(out_dir) / 'config.json'
     save_json(dict(config, signature=signature, status='running',
