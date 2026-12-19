@@ -16,8 +16,11 @@ def _case_file(folder, index, identity, suffix):
 
 def spreadsheet_tasks(dataset='spreadsheet', task_ids=None, data_dir=None):
     data_dir = Path(data_dir) if data_dir else Path(__file__).resolve().parents[1] / 'data'
-    verified = dataset in ('verified', 'spreadsheet_400')
-    if verified:
+    verified = dataset in ('verified', 'spreadsheet_400', 'spreadsheet_400_complex')
+    if dataset == 'spreadsheet_400_complex':
+        root = data_dir / 'spreadsheet_400_complex'
+        metadata = data_dir / 'spreadsheet_400_complex.json'
+    elif verified:
         root = data_dir / 'spreadsheet_400'
         metadata = data_dir / 'spreadsheet_400.json'
     else:

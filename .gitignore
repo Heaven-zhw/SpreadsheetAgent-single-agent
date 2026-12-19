@@ -16,13 +16,14 @@ venv/
 
 # 实验输出
 /src/outs/*
-
+/src/*_outs/
 # 分析产物
 /src/single_error_analysis/
 *.log
 
 # 本地测试目录
 /tests/
+
 
 # 本地模型运行脚本，保留 run_single_agent.sh
 /run_single_agent_*.sh

@@ -5,11 +5,15 @@ set -euo pipefail
 
 # ==================== 1. 每次实验修改这里 ====================
 
-# MODEL_NAME="gemma-4-12B-it"
-# MODEL_URL="http://10.26.35.37:33374/v1"
-MODEL_NAME="Qwen3.5-9B"
-MODEL_URL="http://10.26.35.37:33370/v1"
+MODEL_NAME="gemma-4-12B-it"
+MODEL_URL="http://10.26.35.37:33374/v1"
+# MODEL_NAME="Qwen3.5-9B"
+# MODEL_URL="http://10.26.35.37:33370/v1"
 
+# 空字符串表示根据 MODEL_NAME 自动命名；也可以手动指定目录标签。
+# gemma-4-12B-it -> gemma4_12b_it；Qwen3.5-35B-A3B -> qwen3_5_35b_a3b
+MODEL_TAG="gemma4_12b_it"
+# MODEL_TAG="qwen3_5_9b"
 
 AGENT_POLICY="${AGENT_POLICY:-legacy}"  # legacy / autonomous / agenda
 
@@ -23,16 +27,13 @@ ENABLE_EXECUTION_VERIFICATION="${ENABLE_EXECUTION_VERIFICATION:-0}"
 # spreadsheet = SpreadsheetBench，原始912题
 # verified    = SpreadsheetBench Verified，完整400题
 # DATASETS=(realhit spreadsheet verified)
-# DATASETS=(realhit)
-DATASETS=(verified)
+DATASETS=(realhit_complex_800 spreadsheet_400_complex)
+# DATASETS=(verified)
 
 # 只用于 SpreadsheetBench，RealHiT 不传这个参数。
 EVAL_VERSION="augment"  # augment / official / aug_recalc / offic_recalc
 
-# 空字符串表示根据 MODEL_NAME 自动命名；也可以手动指定目录标签。
-# gemma-4-12B-it -> gemma4_12b_it；Qwen3.5-35B-A3B -> qwen3_5_35b_a3b
-# MODEL_TAG="gemma4_12b_it"
-MODEL_TAG="qwen3_5_9b"
+
 RUN_TAG="$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)"
 PYTHON_BIN="python"  # 使用当前已激活环境中的 Python
 
@@ -114,7 +115,7 @@ fi
 declare -A SEEN_DATASETS=()
 for DATASET in "${DATASETS[@]}"; do
   case "$DATASET" in
-    realhit|spreadsheet|verified) ;;
+    realhit|realhit_complex_800|spreadsheet|verified|spreadsheet_400_complex) ;;
     spreadsheet_400) DATASET="verified" ;;
     *) echo "不支持的数据集：$DATASET" >&2; exit 1 ;;
   esac
@@ -131,19 +132,21 @@ cd "$SRC_DIR"
 for DATASET in "${DATASETS[@]}"; do
   case "$DATASET" in
     realhit) PREFIX="realhitbench_2384" ;;
+    realhit_complex_800) PREFIX="realhitbench_complex_800" ;;
     spreadsheet) PREFIX="spreadsheetbench_all912" ;;
     verified|spreadsheet_400) PREFIX="spreadsheetbench_verified400" ;;
+    spreadsheet_400_complex) PREFIX="spreadsheetbench_complex" ;;
   esac
   EXTRA_ARGS=()
   TAG="$FEATURE_TAG"
-  if [[ "$DATASET" != realhit && "$ENABLE_EXECUTION_VERIFICATION" == 1 ]]; then
+  if [[ "$DATASET" != realhit* && "$ENABLE_EXECUTION_VERIFICATION" == 1 ]]; then
     EXTRA_ARGS+=(--enable_execution_verification)
     TAG+="__audit"
   fi
   RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}${TAG}__${RUN_TAG}"
 
-  if [[ "$DATASET" == "realhit" ]]; then
-    COMMAND=("$PYTHON_BIN" -u realhit.py "${COMMON_ARGS[@]}" --run_name "$RUN_NAME")
+  if [[ "$DATASET" == realhit* ]]; then
+    COMMAND=("$PYTHON_BIN" -u realhit.py "${COMMON_ARGS[@]}" --dataset "$DATASET" --run_name "$RUN_NAME")
   else
     COMMAND=("$PYTHON_BIN" -u spreadsheet.py "${COMMON_ARGS[@]}"
       "${EXTRA_ARGS[@]}" --dataset "$DATASET" --eval_version "$EVAL_VERSION" --run_name "$RUN_NAME")

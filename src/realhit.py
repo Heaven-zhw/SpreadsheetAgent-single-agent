@@ -11,7 +11,8 @@ from core.solver.single_agent import add_agent_arguments, record_run, preflight,
 repo_dir = os.path.abspath(os.path.dirname(__file__))
 
 def get_dataset():
-    data = load_jsonl(os.path.join(repo_dir, "data/realhit.json"))
+    dataset_name = getattr(args, 'dataset', 'realhit')
+    data = load_jsonl(os.path.join(repo_dir, 'data', dataset_name + '.json'))
     selected = set(map(str, getattr(args, "task_ids", None) or []))
     known = {str(d["id"]) for d in data["queries"]}
     if selected - known:
@@ -22,7 +23,7 @@ def get_dataset():
         if selected and str(d['id']) not in selected:
             continue
         d = dict(d)
-        real_dir = os.path.join(repo_dir, 'data/realhit')
+        real_dir = os.path.join(repo_dir, 'data', 'realhit_complex_800' if dataset_name == 'realhit_complex_800' else 'realhit')
         d.update(dict(
             real_dir=real_dir,
             mount_dir={real_dir: "/mnt/data/input"},
@@ -40,7 +41,7 @@ def solution():
     out_dir = os.path.join(repo_dir, 'outs', args.suffix)
     data = get_dataset()
     save_images = getattr(args, 'save_images', True)
-    record_run(out_dir, args, data, dataset='realhit', data_dir=os.path.join(repo_dir, 'data'))
+    record_run(out_dir, args, data, dataset=getattr(args, 'dataset', 'realhit'), data_dir=os.path.join(repo_dir, 'data'))
     results = [None] * len(data)
     status, error, services_ready = 'failed', None, False
     try:
@@ -79,6 +80,7 @@ if __name__ == "__main__":
     parser.add_argument('--temperature', type=float, default=0)
 
     parser.add_argument('--task_ids', nargs='+')
+    parser.add_argument('--dataset', choices=['realhit', 'realhit_complex_800'], default='realhit')
     add_agent_arguments(parser)
 
 

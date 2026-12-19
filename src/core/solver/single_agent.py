@@ -572,14 +572,14 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
     features = feature_options(args, dataset)
     source_root = Path(__file__).resolve().parents[2]
     data_root = Path(data_dir) if data_dir else source_root / 'data'
-    metadata = data_root / {'verified': 'spreadsheet_400.json', 'spreadsheet_400': 'spreadsheet_400.json', 'spreadsheet': 'spreadsheet.json',
-                            'realhit': 'realhit.json'}[dataset]
+    metadata = data_root / {'verified': 'spreadsheet_400.json', 'spreadsheet_400': 'spreadsheet_400.json', 'spreadsheet_400_complex': 'spreadsheet_400_complex.json', 'spreadsheet': 'spreadsheet.json',
+                            'realhit': 'realhit.json', 'realhit_complex_800': 'realhit_complex_800.json'}[dataset]
     paths = set()
     for task in tasks:
         if not isinstance(task, dict) or 'real_dir' not in task:
             continue
         folder = Path(task['real_dir'])
-        if dataset == 'realhit':
+        if dataset in ('realhit', 'realhit_complex_800'):
             paths.add(folder / (task['FileName'] + '.xlsx'))
             if task['QuestionType'] == 'Structure Comprehending':
                 paths.add(folder / (task['FileName'] + '_swap.xlsx'))

@@ -245,6 +245,18 @@ COMMON_ARGS=(
 
 三个命令是三个独立实验，按需要选择；也可顺序运行。
 
+RealHiTBench，复杂结构分层子集800题：
+
+```bash
+python -u realhit.py "${COMMON_ARGS[@]}" \
+  --dataset realhit_complex_800 \
+  --run_name "realhitbench_complex_800__${RUN_TAG}"
+```
+
+`realhit_latex_complex_800/` 是 `realhit_complex_800` 的配套 LaTeX 资源目录，不是独立数据集。LaTeX 工具按同名工作簿文件使用它。
+
+该子集从复杂结构候选池中固定随机种子 `20261219` 分层抽取，按原始全集的三类 QuestionType 保持 408/259/133 的数量比例。元信息为 `data/realhit_complex_800.json` 以及配套目录 `data/realhit_latex_complex_800/`，旧的 `realhit_complex` 与 `realhit_latex_complex` 已移除。
+
 RealHiTBench，2384题：
 
 ```bash
