@@ -114,6 +114,7 @@ def experiment_metrics(events):
     """Count each response once, even if it requested multiple tools."""
     tools, tokens, failures, anomalies, repairs = (Counter() for _ in range(5))
     stages, tool_tokens = {}, {}
+    binding_usage = Counter()
     missing_usage = 0
     for event in events:
         if event.get('name'):
@@ -129,16 +130,34 @@ def experiment_metrics(events):
                     tokens[key] += usage[key]
                     tool_tokens.setdefault(bucket, Counter())[key] += usage[key]
         kind = event.get('kind')
+        if event.get('name') == 'resolve_binding':
+            if event.get('status') == 'ok':
+                binding_usage['resolved'] += len(event.get('binding_ids') or [event.get('binding_id')])
+            else:
+                binding_usage['failed_lookups'] += 1
+        if event.get('fallback') == 'inspect_in_python':
+            binding_usage['fallbacks'] += 1
         if kind == 'bind_cells':
             stages.setdefault(event['stage'], Counter()).update(
                 {k: event[k] for k in ('calls', 'successes', 'conflicts')})
             failures.update(event['failures'])
         elif kind == 'trial_audit':
             anomalies.update(event['warnings'] + event['errors'])
+        elif kind == 'binding_access':
+            binding_usage[event['stage'] + '_accesses'] += 1
+        elif kind == 'binding_result':
+            binding_usage['reports_' + event['status']] += 1
         elif kind == 'audit_repair':
             repairs[event['status']] += 1
+        # Count findings once per check. Raw traces are also kept when ECV is off.
+        access = event.get('access') if kind == 'binding_access_audit' else event.get('binding_access_report')
+        result = event.get('result') if kind == 'binding_access_audit' else event.get('binding_result_report')
+        for report in (access, result):
+            if report:
+                for issue in report.get('errors', []) + report.get('warnings', []):
+                    anomalies[issue['type'] if isinstance(issue, dict) else issue] += 1
     return dict(tool_calls=tools, tokens=tokens, tokens_by_action=tool_tokens, missing_usage=missing_usage,
-                bind_cells=stages, binding_failures=failures, audit_anomalies=anomalies,
+                bind_cells=stages, binding_usage=binding_usage, binding_failures=failures, audit_anomalies=anomalies,
                 repair_attempts=sum(repairs.values()), repair_results=repairs)
 
 

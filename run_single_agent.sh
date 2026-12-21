@@ -139,14 +139,14 @@ for DATASET in "${DATASETS[@]}"; do
   esac
   EXTRA_ARGS=()
   TAG="$FEATURE_TAG"
-  if [[ "$DATASET" != realhit* && "$ENABLE_EXECUTION_VERIFICATION" == 1 ]]; then
+  if [[ "$ENABLE_EXECUTION_VERIFICATION" == 1 && ( "$DATASET" != realhit* || "$GROUNDING_MODE" != off ) ]]; then
     EXTRA_ARGS+=(--enable_execution_verification)
     TAG+="__audit"
   fi
   RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}${TAG}__${RUN_TAG}"
 
   if [[ "$DATASET" == realhit* ]]; then
-    COMMAND=("$PYTHON_BIN" -u realhit.py "${COMMON_ARGS[@]}" --dataset "$DATASET" --run_name "$RUN_NAME")
+    COMMAND=("$PYTHON_BIN" -u realhit.py "${COMMON_ARGS[@]}" "${EXTRA_ARGS[@]}" --dataset "$DATASET" --run_name "$RUN_NAME")
   else
     COMMAND=("$PYTHON_BIN" -u spreadsheet.py "${COMMON_ARGS[@]}"
       "${EXTRA_ARGS[@]}" --dataset "$DATASET" --eval_version "$EVAL_VERSION" --run_name "$RUN_NAME")

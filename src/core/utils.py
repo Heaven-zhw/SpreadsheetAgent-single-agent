@@ -188,10 +188,12 @@ def execute_python(arguments, **kwargs):
         mode = kwargs.get('grounding_mode', 'off')
         if mode != 'off':
             from .sheet_ground import inject_grounding, collect_bindings
-            code = inject_grounding(code, mode)
+            code = inject_grounding(code, mode, kwargs.get('bindings'))
         exec_result = client.execute(code)
         if mode != 'off':
             exec_result = collect_bindings(exec_result, kwargs.get('events', []), 'exploration')
+            from .ecv import collect_binding_access
+            exec_result = collect_binding_access(exec_result, kwargs.get('events', []), 'exploration')
     except Exception as e:
         exec_result = traceback.format_exc()
     raw_result = str(exec_result)
@@ -332,6 +334,89 @@ read_excel_region_tool = {
             'required': ['question', 'path', 'sheet_name', 'range'], 'additionalProperties': False}}}
 
 
+probe_region_tool = {
+    'type': 'function', 'function': {
+        'name': 'probe_region',
+        'description': 'Inspect workbook structure without returning a cell matrix. Use when the task has '
+                       'multi-level or repeated headers, totals, aggregation, ranking, comparison, or an '
+                       'unclear data boundary. If the lookup fails, inspect cells in Python.',
+        'parameters': {'type': 'object', 'properties': {
+            'question': {'type': 'string', 'description': 'Task-related structural question.'},
+            'path': {'type': 'string', 'description': 'Mounted workbook path.'},
+            'sheet_name': {'type': 'string', 'description': 'Exact worksheet name.'},
+            'query': {'type': 'string', 'description': 'Labels, metrics or groups to locate.'},
+            'range': {'type': 'string', 'description': 'Optional bounded area to inspect.'}},
+            'required': ['question', 'path', 'sheet_name', 'query'], 'additionalProperties': False}}}
+
+
+resolve_binding_tool = {
+    'type': 'function', 'function': {
+        'name': 'resolve_binding',
+        'description': 'After probe_region, copy one vertical header_path per column. For comparison or '
+                       'multiple metrics use additional_paths. On ambiguity inspect candidates or use Python.',
+        'parameters': {'type': 'object', 'properties': {
+            'question': {'type': 'string', 'description': 'Task-related binding question.'},
+            'path': {'type': 'string', 'description': 'Mounted workbook path.'},
+            'sheet_name': {'type': 'string', 'description': 'Exact worksheet name.'},
+            'header_path': {'type': 'array', 'items': {'type': 'string'},
+                            'description': 'One column, from ancestor to leaf, e.g. ["2024", "Revenue"].'},
+            'additional_paths': {'type': 'array', 'maxItems': 7,
+                                 'items': {'type': 'array', 'items': {'type': 'string'}},
+                                 'description': 'Other columns, e.g. [["2024","Cost"],["2023","Revenue"]].'},
+            'scope': {'type': 'string', 'enum': ['all_records', 'visible_range']},
+            'range': {'type': 'string', 'description': 'Optional bounded header area.'},
+            'exclude_labels': {'type': 'array', 'items': {'type': 'string'},
+                               'description': 'Exact labels to exclude.'}},
+            'required': ['question', 'path', 'sheet_name', 'header_path'],
+            'additionalProperties': False}}}
+
+
+def probe_region(arguments, **kwargs):
+    from .region_probe import probe_workbook
+    arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+    path = resolve_tool_path(arguments['path'], kwargs['mount_dir'])
+    result = probe_workbook(path, arguments['sheet_name'], arguments.get('query', ''), arguments.get('range'))
+    if kwargs.get('grounding_mode', 'off') != 'off':
+        result['requires_binding'] = bool(result['merged_ranges'] or result['repeated_headers']
+                                          or result['summary_rows'])
+    result.update(question=arguments['question'][:240], path=arguments['path'])
+    return dict(role='tool', content=json.dumps(result, ensure_ascii=False, default=str))
+
+
+def resolve_binding(arguments, **kwargs):
+    from openpyxl import load_workbook
+    from .region_probe import resolve_binding_from_sheet
+    arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+    path = resolve_tool_path(arguments['path'], kwargs['mount_dir'])
+    extra = arguments.get('additional_paths', [])
+    if not isinstance(extra, list) or len(extra) > 7:
+        raise ValueError('Provide up to seven additional header paths.')
+    paths = [arguments['header_path'], *extra]
+    if not all(isinstance(p, list) and p and all(isinstance(v, str) and v.strip() for v in p)
+               for p in paths):
+        raise ValueError('Each path must be a list of labels for one column.')
+    if kwargs.get('grounding_mode') == 'header' and (
+            any(len(p) != 1 for p in paths) or arguments.get('exclude_labels')):
+        raise ValueError('header mode takes a single label without exclusions.')
+    results = []
+    book = load_workbook(path, data_only=False)
+    try:
+        sheet = book[arguments['sheet_name']]
+        for labels in paths:
+            binding = resolve_binding_from_sheet(sheet, labels, arguments.get('scope', 'all_records'),
+                                                 arguments.get('range'), arguments.get('exclude_labels'))
+            binding.pop('coordinates')
+            binding['path'] = arguments['path']
+            binding['python'] = f"values = context.values({binding['binding_id']!r})"
+            results.append(binding)
+    finally:
+        book.close()
+    # Register the batch only after every path has resolved uniquely.
+    result = results[0] if not extra else dict(bindings=results)
+    result['question'] = arguments['question'][:240]
+    return dict(role='tool', content=json.dumps(result, ensure_ascii=False, default=str))
+
+
 def read_excel_region(arguments, **kwargs):
     """Read exact cells with optional bounded local hints."""
     from openpyxl import load_workbook
@@ -402,6 +487,18 @@ def read_excel_region(arguments, **kwargs):
                       merge_anchors=merge_anchors,
                       note='Each row starts with its Excel row number. Columns are Excel letters, NOT data headers. '
                            'null/omitted rows are blank. Formulas are shown as formulas.')
+        if kwargs.get('grounding_mode', 'off') != 'off' and rows:
+            # Detect duplicate labels even when the separate local probe ablation is off.
+            seen = set()
+            repeated = []
+            for value in rows[0][1:]:
+                if isinstance(value, str) and value.strip():
+                    label = value.strip().casefold()
+                    if label in seen:
+                        repeated.append(value[:48])
+                    seen.add(label)
+            if repeated:
+                result['repeated_headers'] = repeated[:6]
         if kwargs.get('enable_region_probe') and area:
             from .region_probe import region_probe
             hints = region_probe(sheet, (left, top, right, bottom), merge_anchors)

@@ -15,9 +15,9 @@ bash run_single_agent.sh
 ENABLE_REGION_PROBE=1 \
 bash run_single_agent.sh
 
-# B：普通表头定位
-GROUNDING_MODE=header \
-bash run_single_agent.sh
+## B：普通表头定位
+# GROUNDING_MODE=header \
+# bash run_single_agent.sh
 
 # C：多级表头定位
 GROUNDING_MODE=hierarchical \

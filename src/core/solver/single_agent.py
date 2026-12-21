@@ -14,6 +14,7 @@ from ..client import ClientJupyterKernel
 from .. import utils
 from ..utils import stage_workbook
 from ..trial_audit import TrialMismatch
+from ..ecv import binding_access_report, binding_result_report
 from .task_state import TaskState, TASK_UPDATE_SCHEMA
 
 
@@ -89,6 +90,7 @@ The agenda is your revisable working state, not a correctness oracle or a tool-u
 
 TOOLS = [utils.read_excel_region_tool, utils.python_tool,
          utils.convert_excel_to_image_tool, utils.convert_excel_to_latex_tool]
+OPTIONAL_TOOLS = [utils.probe_region_tool, utils.resolve_binding_tool]
 # A constrained final action lets the model choose to finish while the server
 # enforces required tool parameters. This is not an extra agent/model call.
 TOOLS = json.loads(json.dumps(TOOLS))
@@ -100,7 +102,7 @@ TOOLS.append({'type': 'function', 'function': {
         'description': 'Final answer in the requested format; for workbook tasks the full standalone Python program.'}},
         'required': ['answer'], 'additionalProperties': False}}})
 FUNCTIONS = {t['function']['name']: getattr(utils, t['function']['name'])
-             for t in TOOLS if t['function']['name'] != 'submit_result'}
+             for t in TOOLS + OPTIONAL_TOOLS if t['function']['name'] != 'submit_result'}
 
 
 VISUAL_QUESTION = re.compile(
@@ -108,6 +110,10 @@ VISUAL_QUESTION = re.compile(
     r'indent(?:ed|ation)?|shad(?:ed|ing)|background|red|blue|green|yellow|orange|'
     r'purple|pink|gr[ae]y|visual(?:ly)?\s+group(?:s|ing)?)\b|'
     r'颜色|高亮|加粗|斜体|下划线|字体|缩进|底色|视觉分组', re.IGNORECASE)
+STRUCTURE_TASK = re.compile(
+    r'\b(?:headers?|totals?|subtotals?|aggregate|sum|average|mean|rank\w*|compare|percentage|'
+    r'count|highest|lowest|maximum|minimum|how many)\b|'
+    r'表头|合计|小计|汇总|平均|排名|比较|百分比|计数', re.IGNORECASE)
 
 
 def required_views(question=None, observation=None):
@@ -146,37 +152,43 @@ def workbook_overview(path):
 
 
 def feature_options(args, dataset=None):
-    return dict(enable_region_probe=getattr(args, 'enable_region_probe', False),
-                grounding_mode=getattr(args, 'grounding_mode', 'off'),
-                enable_execution_verification=dataset != 'realhit' and
-                getattr(args, 'enable_execution_verification', False))
+    mode = getattr(args, 'grounding_mode', 'off')
+    qa = dataset in ('realhit', 'realhit_complex_800')
+    return dict(enable_region_probe=getattr(args, 'enable_region_probe', False), grounding_mode=mode,
+                enable_execution_verification=getattr(args, 'enable_execution_verification', False)
+                and (not qa or mode != 'off'))
 
 
 def system_prompt_for(policy, enable_region_probe=False, grounding_mode='off',
-                      enable_execution_verification=False):
+                      enable_execution_verification=False, workbook=True):
     prompt = {'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT, 'agenda': AGENDA_PROMPT}[policy]
-    if enable_region_probe:
+    if enable_region_probe or grounding_mode != 'off':
         prompt += """
-Region hints sample repeated labels, style differences and possible totals. Verify their meaning.
-When boundaries or header ownership are unclear, expand local reads or inspect merged groups
-in LaTeX. Use a local screenshot for visual grouping and Python for precise styles.
+Use probe_region for repeated/merged headers, summaries, aggregation, comparisons or uncertain
+boundaries. It can scan beyond the 400-cell preview. Confirm the full record span before computing.
+If probing fails, inspect cells directly in Python.
 """
     if grounding_mode != 'off':
         prompt += """
-bind_cells is predefined in Python and standalone submissions. Use a normal openpyxl worksheet
-before editing. Bind again on each input. It returns cells in an inclusive 1-based span.
-Default axis='column' returns rows down one column. For axis='row' span selects columns.
-If no unique match, inspect candidate coordinates and refine headers/path. Direct Python is allowed.
+After probing, copy ONE header_path from header_candidates into resolve_binding per metric.
+For comparisons bind all relevant columns together using additional_paths. Keep row filters separate.
+For ambiguous matches narrow the header range. If unresolved, verify the records in openpyxl.
+For a bound column use context.values(binding_id) for values or context.read(binding_id) for cells
+in Python and in the final program. context is preloaded. Example for a complete column sum:
+values = context.values("Sales!B1")
+print(sum(v for v in values if isinstance(v, (float, int))))
+Use ws.cell() for other coordinates. Check whether any excluded or blank rows matter.
 """
         if grounding_mode == 'header':
-            prompt += """Use a single header level and name, e.g. cells = bind_cells(ws, 'C4:F4', 'Revenue', (5,20)).
-"""
+            prompt += 'Use only leaf names, e.g. header_path=["Revenue"], additional_paths=[["Cost"]].\n'
         else:
-            prompt += """Use a merged header path ending at the leaf, e.g.
-cells = bind_cells(ws, headers="C3:F4", path=["2024","实际收入"], span=(5,20), skip=(2,["小计","合计"]))
-Optional skip excludes exact labels in column 2 (row 2 for axis='row').
-"""
-    if enable_execution_verification:
+            prompt += 'Example: header_path=["Group","3"], additional_paths=[["Group","6"]].\n'
+        if enable_execution_verification:
+            prompt += ('Check complete numeric aggregates before submitting, e.g. '
+                       'context.report_result(total, "sum", ["Sales!B1"]). Use the actual IDs and operation '
+                       '(sum, count, mean, min, max, difference, ratio or percentage of two sums). '
+                       'Skip this check for filtered subsets.\n')
+    if enable_execution_verification and workbook:
         prompt += """
 A local trial checks changed coordinates and new Excel errors. On a mismatch you have one
 targeted repair. Correct and resubmit the complete program using only the observed input.
@@ -207,6 +219,21 @@ class SingleAgent:
         if self.agent_policy not in ('legacy', 'autonomous', 'agenda'):
             raise ValueError('Unknown agent_policy')
         self.tools = json.loads(json.dumps(TOOLS))
+        if self.enable_region_probe or self.grounding_mode != 'off':
+            self.tools.append(json.loads(json.dumps(utils.probe_region_tool)))
+        if self.grounding_mode != 'off':
+            binding_tool = json.loads(json.dumps(utils.resolve_binding_tool))
+            if self.grounding_mode == 'header':
+                properties = binding_tool['function']['parameters']['properties']
+                properties.pop('exclude_labels')
+                properties['header_path'].update(maxItems=1, description='Single leaf name, e.g. ["Revenue"].')
+                properties['additional_paths']['description'] = 'Additional single names, e.g. [["Cost"]].'
+                properties['additional_paths']['items']['maxItems'] = 1
+            self.tools.append(binding_tool)
+            python_tool = next(t['function'] for t in self.tools if t['function']['name'] == 'execute_python')
+            python_tool['description'] += (
+                ' Start with context.values(binding_id) for a bound column. Only returned IDs exist. '
+                'Use openpyxl for additional unbound columns.')
         if self.agent_policy != 'legacy':
             for tool in self.tools:
                 function = tool['function']
@@ -216,9 +243,11 @@ class SingleAgent:
                 if self.agent_policy == 'agenda':
                     function['parameters']['properties']['task_update'] = TASK_UPDATE_SCHEMA
 
-    def run(self, prompt, mount_dir, messages, events, trace_path, submit=None, question=None):
+    def run(self, prompt, mount_dir, messages, events, trace_path, submit=None, question=None,
+            binding_state=None):
         """Mutate supplied trace lists so callers retain evidence on every failure."""
-        system_prompt = system_prompt_for(self.agent_policy, **feature_options(self, None if submit else 'realhit'))
+        options = feature_options(self, None if submit else 'realhit')
+        system_prompt = system_prompt_for(self.agent_policy, **options, workbook=bool(submit))
         messages.extend([dict(role='system', content=system_prompt), dict(role='user', content=prompt)])
         agenda = TaskState() if self.agent_policy == 'agenda' else None
         client = ClientJupyterKernel(self.code_exec_url, mount_dir)
@@ -229,6 +258,16 @@ class SingleAgent:
         seen_reads = set()
         avoid_tool = None
         available_names = {tool['function']['name'] for tool in self.tools}
+        grounding = self.grounding_mode != 'off'
+        bindings = binding_state if grounding and binding_state is not None else []
+        verify_bindings = grounding and options['enable_execution_verification']
+        # Schedule each step once, separately from the mandatory legacy views.
+        attempted = set()
+        structure_calls = set()
+        structure_failures = 0
+        structure_names = {'probe_region', 'resolve_binding'}
+        structural_task = bool(STRUCTURE_TASK.search(question or ''))
+        pending = 'probe_region' if 'probe_region' in available_names and structural_task else None
         required = {name: reason for name, reason in (required_views(question=question)
                     if self.agent_policy == 'legacy' else {}).items()
                     if name in available_names}
@@ -272,19 +311,26 @@ class SingleAgent:
                 if turn > self.max_turns and not repair:
                     break
                 parameters = dict(self.model_params)
-                available_tools = [t for t in self.tools if t['function']['name'] != avoid_tool]
+                finishing = repair is not None or (observed and turn > max(1, self.max_turns - 3))
+                # Do not allow alternating probe/binding failures to consume the remaining turns.
+                hidden = set() if finishing else {avoid_tool}
+                if structure_failures >= 2 or finishing:
+                    hidden.update(structure_names)
+                available_tools = [t for t in self.tools if t['function']['name'] not in hidden]
                 avoid_tool = None
                 if recover_generation:
                     parameters.update(chat_template_kwargs={'enable_thinking': False}, tool_choice='required')
                     recover_generation = False
                 if turn == 1:
                     parameters['tool_choice'] = {'type': 'function', 'function': {'name': 'read_excel_region'}}
-                elif repair or (observed and turn > max(1, self.max_turns - 3)):
-                    # Reserve final turns for a complete submission and runtime repair.
+                elif finishing:
+                    # Leave the last three turns for legacy views, submission and runtime repair.
                     name = missing_views()[0] if missing_views() else 'submit_result'
-                    available_tools = [t for t in self.tools if t['function']['name'] != avoid_tool
-                                       or t['function']['name'] == name]
                     parameters['tool_choice'] = {'type': 'function', 'function': {'name': name}}
+                elif pending and pending not in hidden and turn < self.max_turns:
+                    parameters['tool_choice'] = {'type': 'function', 'function': {'name': pending}}
+                    attempted.add(pending)
+                    pending = None
                 response = utils.model_resp(self.url, messages, tools=available_tools,
                                             model_params=parameters, api_key=self.api_key)
                 message = response.get('message') or {}
@@ -309,11 +355,12 @@ class SingleAgent:
                 messages.append(message)
                 events.append(dict(turn=turn, finish_reason=reason,
                                    protocol_recovery=recovery,
+                                   tool_choice=parameters['tool_choice'],
                                    tool_names=[c.get('function', {}).get('name', 'unknown')
                                                for c in message.get('tool_calls') or []],
                                    request_budget=response.get('request_budget'), usage=response.get('usage')))
                 save('running')
-                if (reason == 'length' and not message.get('tool_calls')
+                if (reason == 'length' and (not message.get('tool_calls') or 'probe_region' in available_names)
                         and incomplete_responses < 2 and turn < self.max_turns):
                     incomplete_responses += 1
                     recover_generation = True
@@ -391,13 +438,24 @@ class SingleAgent:
                             events.append(dict(event, status='submitted'))
                             save('submitted')
                             return answer.strip()
-                        if name not in FUNCTIONS:
+                        if name not in available_names or name not in FUNCTIONS:
                             raise ValueError(f'Unknown tool: {name}')
+                        if name in structure_names and (finishing or structure_failures >= 2):
+                            raise ValueError('Structure lookup finished. Use the existing evidence or Python.')
+                        if name == 'resolve_binding' and 'probe_region' not in successful:
+                            raise ValueError('Call probe_region first to identify one header path.')
                         arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
                         event['question'] = arguments.get('question')
                         schema = next(t['function']['parameters'] for t in self.tools if t['function']['name'] == name)
                         for key in schema['required']:
-                            if not isinstance(arguments.get(key), str) or not arguments[key].strip():
+                            value = arguments.get(key)
+                            valid = (isinstance(value, str) and bool(value.strip()))
+                            if schema['properties'][key]['type'] == 'array':
+                                valid = isinstance(value, list) and bool(value) and all(
+                                    isinstance(item, str) and item.strip() for item in value)
+                                if not valid:
+                                    raise ValueError(f'{key} must be a nonempty list of labels for ONE column.')
+                            if not valid:
                                 hint = (' execute_python requires actual Python in code, for example '
                                         '{"question":"Read the relevant cells","code":"import openpyxl; '
                                         'wb=openpyxl.load_workbook(\\"/mnt/data/input/FILE.xlsx\\"); '
@@ -407,15 +465,21 @@ class SingleAgent:
                                 raise ValueError(f'{key} must be a nonempty string.' + hint)
                         action = json.dumps([name, {k: v for k, v in arguments.items() if k != 'question'}],
                                             sort_keys=True)
+                        if name in structure_names:
+                            if action in structure_calls:
+                                raise ValueError('This lookup already ran. Reuse its result or inspect cells in Python.')
+                            structure_calls.add(action)
                         if action in failed_actions:
                             avoid_tool = name
                             raise ValueError('This exact action already failed: ' + failed_actions[action]
                                              + '. Change the failing code/arguments instead of repeating it.')
                         invoked = True
+                        call_start = len(events)
                         result = FUNCTIONS[name](arguments, client=client, mount_dir=mount_dir,
                                                  excel2image_url=self.excel2image_url,
                                                  enable_region_probe=self.enable_region_probe,
-                                                 grounding_mode=self.grounding_mode, events=events)
+                                                 grounding_mode=self.grounding_mode, events=events,
+                                                 bindings=bindings)
                         raw_output = result.pop('raw_output', None)
                         image = result.pop('image_message', None)
                         if image:
@@ -429,6 +493,39 @@ class SingleAgent:
                         event['status'] = 'error' if failed else 'ok'
                         if not failed:
                             successful.add(name)
+                            if name in ('execute_python', 'resolve_binding'):
+                                structure_failures = 0
+                            if name == pending:
+                                pending = None
+                            if name == 'probe_region':
+                                attempted.add(name)
+                                probe = json.loads(result['content'])
+                                if (grounding and not bindings and 'resolve_binding' not in attempted
+                                        and (structural_task or probe.get('requires_binding'))
+                                        and probe.get('header_candidates')):
+                                    pending = 'resolve_binding'
+                                    feedback.append('Copy one header_path. Include other metrics in additional_paths '
+                                                    'as separate paths. Apply row filters in Python.')
+                            elif name == 'resolve_binding':
+                                attempted.add(name)
+                                response_data = json.loads(result['content'])
+                                resolved = response_data.get('bindings') or [response_data]
+                                ids = [b['binding_id'] for b in resolved]
+                                bindings[:] = [b for b in bindings if b['binding_id'] not in ids]
+                                bindings.extend(resolved)
+                                # An earlier KeyError can now be fixed by a newly registered ID.
+                                failed_actions.clear()
+                                event['binding_ids'] = ids
+                                if len(resolved) == 1:
+                                    event.update(binding_id=ids[0], data_range=resolved[0]['data_range'],
+                                                 record_count=resolved[0]['record_count'])
+                                feedback.append(f'Use context.values(id) with these IDs: {ids}. '
+                                                'For other columns use openpyxl. No import is needed.')
+                                if 'execute_python' not in attempted:
+                                    pending = 'execute_python'
+                                if verify_bindings:
+                                    feedback.append('For full-column aggregates, call context.report_result '
+                                                    'with your numeric result, operation and IDs in this execution.')
                             if name == 'read_excel_region':
                                 try:
                                     observation = json.loads(result['content'])
@@ -436,6 +533,11 @@ class SingleAgent:
                                     observation = {}
                                 if not isinstance(observation, dict):
                                     observation = {}
+                                hints = observation.get('region_probe') or {}
+                                if ('probe_region' in available_names and 'probe_region' not in attempted
+                                        and (observation.get('merged_ranges') or hints.get('possible_totals')
+                                             or hints.get('repeated_labels') or observation.get('repeated_headers'))):
+                                    pending = 'probe_region'
                                 inferred = (required_views(observation=observation)
                                             if self.agent_policy == 'legacy' else {})
                                 added = {key: value for key, value in inferred.items()
@@ -445,6 +547,19 @@ class SingleAgent:
                                     event['required_views_added'] = added
                                     if missing_views():
                                         feedback.append(evidence_reminder())
+                        if name == 'execute_python' and not failed and bindings and verify_bindings:
+                            current = events[call_start:]
+                            access = binding_access_report(current, bindings, 'exploration')
+                            result_check = binding_result_report(current, bindings, 'exploration')
+                            event.update(binding_access_report=access, binding_result_report=result_check)
+                            if access['errors'] or result_check['errors']:
+                                feedback.append('Check the conflicting calculation before submission. '
+                                                'Recompute only the affected metric. ' + json.dumps(
+                                                    access['errors'] + result_check['errors'], ensure_ascii=False))
+                            elif 'binding_not_used' in access['warnings'] and not any(
+                                    e.get('binding_access_report') for e in events[:call_start]):
+                                feedback.append('Some bindings were not read in this call. Use context.values(id) '
+                                                'if relevant. You can continue with verified direct coordinates.')
                         if failed:
                             detail = utils.concise_python_output(
                                 raw_output if raw_output is not None else result['content'], 900)
@@ -483,6 +598,21 @@ class SingleAgent:
                         raise
                     except Exception as error:
                         trial_failed(error)
+                        if name in structure_names and name in available_names:
+                            attempted.add(name)
+                            structure_failures += 1
+                            if name == pending:
+                                pending = None
+                            # Allow a changed path immediately after a candidate conflict.
+                            if name == 'probe_region':
+                                avoid_tool = name
+                            event['fallback'] = 'inspect_in_python'
+                            if structure_failures >= 2:
+                                pending = 'execute_python'
+                            feedback.append('Use Python to inspect the relevant cells directly or refine the selection.')
+                        if (name == 'read_excel_region' and '400 cells' in str(error)
+                                and 'probe_region' in available_names and 'probe_region' not in attempted):
+                            pending = 'probe_region'
                         if agenda and name == 'submit_result':
                             agenda.update(dict(reopen=[dict(id='g0', reason='Submission failed: ' + str(error)[:250])]))
                         result = dict(role='tool', tool_call_id=call['id'],
@@ -546,7 +676,8 @@ def add_agent_arguments(parser):
     parser.add_argument('--agent_policy', choices=['legacy', 'autonomous', 'agenda'], default='agenda')
     parser.add_argument('--enable_region_probe', action='store_true')
     parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical'], default='off')
-    parser.add_argument('--enable_execution_verification', action='store_true', help='SpreadsheetBench only')
+    parser.add_argument('--enable_execution_verification', action='store_true',
+                        help='Check declared bindings and audit SpreadsheetBench trial workbooks.')
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--max_turns', type=int, default=20)
     parser.add_argument('--max_tokens', type=int, default=4096)
@@ -570,6 +701,7 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
         raise ValueError('workers, max_turns and max_tokens must be positive')
     policy = getattr(args, 'agent_policy', 'agenda')
     features = feature_options(args, dataset)
+    qa = dataset in ('realhit', 'realhit_complex_800')
     source_root = Path(__file__).resolve().parents[2]
     data_root = Path(data_dir) if data_dir else source_root / 'data'
     metadata = data_root / {'verified': 'spreadsheet_400.json', 'spreadsheet_400': 'spreadsheet_400.json', 'spreadsheet_400_complex': 'spreadsheet_400_complex.json', 'spreadsheet': 'spreadsheet.json',
@@ -607,7 +739,7 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
                   parameters=dict(agent_policy=policy, **features, workers=workers, max_turns=turns, max_tokens=tokens,
                                   thinking=getattr(args, 'thinking', False), temperature=getattr(args, 'temperature', 0),
                                   top_p=getattr(args, 'top_p', 1), save_images=getattr(args, 'save_images', True),
-                                  eval_version=getattr(args, 'eval_version', 'augment') if dataset != 'realhit' else None),
+                                  eval_version=getattr(args, 'eval_version', 'augment') if not qa else None),
                   services=dict(code_exec_url=getattr(args, 'code_exec_url', '127.0.0.1:18087'),
                                 excel2image_url=getattr(args, 'excel2image_url', '127.0.0.1:18007')),
                   data=dict(dataset=dataset, metadata=str(metadata.resolve()),
@@ -617,11 +749,12 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
                             files_sha256=hashlib.sha256(json.dumps(files).encode()).hexdigest()),
                   code=dict(files_sha256=implementation,
                             version=hashlib.sha256(json.dumps(implementation, sort_keys=True).encode()).hexdigest()),
-                  system_prompt=system_prompt_for(policy, **features),
+                  system_prompt=system_prompt_for(policy, **features, workbook=not qa),
                   log_policy=LOG_POLICY,
                   execution_policy='Original data directories mounted in Docker; fresh formal kernels; final outputs in spreadsheet/')
-    if dataset != 'realhit' and (features['enable_region_probe'] or features['grounding_mode'] != 'off'
-                                 or features['enable_execution_verification']):
+    if qa:
+        config['execution_policy'] = 'Independent QA conversations on the original and swapped inputs as applicable'
+    elif features['enable_region_probe'] or features['grounding_mode'] != 'off' or features['enable_execution_verification']:
         config['execution_policy'] = 'Single staged input per kernel, temporary trial outputs, formal outputs in spreadsheet/'
     signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     target = Path(out_dir) / 'config.json'

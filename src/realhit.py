@@ -91,7 +91,8 @@ if __name__ == "__main__":
     import warnings
     warnings.filterwarnings("ignore")
 
-    args.enable_execution_verification = False
+    if args.grounding_mode == 'off':
+        args.enable_execution_verification = False
     args.suffix = resolve_run_name(args)
 
     solution()

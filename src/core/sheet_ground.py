@@ -2,7 +2,9 @@
 import ast
 import inspect
 import re
+import json
 from functools import lru_cache
+from . import region_probe
 
 
 def _make_binder(mode, report):
@@ -97,14 +99,121 @@ def _make_binder(mode, report):
 bind_cells = _make_binder('hierarchical', False)
 
 
-@lru_cache(maxsize=2)
-def _source(mode):
+def _context_source(bindings):
+    # Share matching and boundary rules across the host and fresh kernels.
+    helpers = (region_probe._norm, region_probe._bounds, region_probe._headers, region_probe._candidate_headers,
+               region_probe.resolve_binding_from_sheet)
+    source = """
+import json
+import hashlib
+from collections import defaultdict
+import re
+from openpyxl import load_workbook as _binding_load_workbook
+from openpyxl.utils import range_boundaries
+"""
+    source += f'_MAX_BIND_ROWS = {region_probe._MAX_BIND_ROWS}\n_SUMMARY_RE = {region_probe._SUMMARY_RE!r}\n'
+    source += '\n'.join(inspect.getsource(helper) for helper in helpers)
+    source += """
+class _BindingContext:
+    def __init__(self, bindings):
+        self._bindings = {b['binding_id']: b for b in bindings}
+
+    def _lookup(self, key):
+        if key in self._bindings:
+            return self._bindings[key]
+        # A range copied from the tool identifies a declaration, never a raw range
+        # to read in another workbook. Only accept unique, exact matches.
+        matches = [b for b in self._bindings.values()
+                   if key in (b['data_range'], b['sheet'] + '!' + b['data_range'])]
+        if len(matches) == 1:
+            return matches[0]
+        raise KeyError(f'Unknown or ambiguous binding {key!r}. Available IDs: {list(self._bindings)}. '
+                       'Resolve other metrics separately or read them with openpyxl.')
+
+    def _cells(self, binding):
+        book = _binding_load_workbook(binding['path'], data_only=False)
+        try:
+            sheet = book[binding['sheet']]
+            resolved = resolve_binding_from_sheet(
+                sheet, binding['header_path'], binding['scope'], binding['requested_range'],
+                binding['exclude_labels'])
+            return [sheet[coord] for coord in resolved['coordinates']]
+        finally:
+            book.close()
+
+    def read(self, binding_id):
+        binding = self._lookup(binding_id)
+        cells = self._cells(binding)
+        self._mark_access(binding, cells)
+        return cells
+
+    def values(self, binding_id):
+        return [cell.value for cell in self.read(binding_id)]
+
+    def _mark_access(self, binding, cells, reference=False):
+        actual_range = cells[0].coordinate + ':' + cells[-1].coordinate
+        print('__BIND_ACCESS__' + json.dumps(dict(binding_id=binding.get('binding_id'),
+              data_range=actual_range, declared_data_range=binding.get('data_range'),
+              record_count=len(cells), reference=reference,
+              value_digest=hashlib.sha256(json.dumps([cell.value for cell in cells],
+              ensure_ascii=False, default=str, separators=(',', ':')).encode()).hexdigest())) + '__')
+
+    def report_result(self, result, operation='unverified', binding_ids=None):
+        ids = [binding_ids] if isinstance(binding_ids, str) else list(binding_ids or self._bindings)
+        ids = [self._lookup(key)['binding_id'] for key in ids]
+        groups = [self._cells(self._bindings[key]) for key in ids]
+        values = [[cell.value for cell in cells] for cells in groups]
+        numeric = [[value for value in group if isinstance(value, (int, float)) and not isinstance(value, bool)]
+                   for group in values]
+        expected = None
+        if operation == 'sum' and len(numeric) == 1:
+            expected = sum(numeric[0])
+        elif operation == 'count' and len(numeric) == 1:
+            expected = len(numeric[0])
+        elif operation in ('mean', 'average') and len(numeric) == 1 and numeric[0]:
+            expected = sum(numeric[0]) / len(numeric[0])
+        elif operation == 'min' and len(numeric) == 1 and numeric[0]:
+            expected = min(numeric[0])
+        elif operation == 'max' and len(numeric) == 1 and numeric[0]:
+            expected = max(numeric[0])
+        elif operation == 'difference' and len(numeric) == 2:
+            expected = sum(numeric[0]) - sum(numeric[1])
+        elif operation == 'ratio' and len(numeric) == 2 and sum(numeric[1]) != 0:
+            expected = sum(numeric[0]) / sum(numeric[1])
+        elif operation == 'percentage' and len(numeric) == 2 and sum(numeric[1]) != 0:
+            expected = 100 * sum(numeric[0]) / sum(numeric[1])
+        status = 'unverified'
+        if any(c.data_type in ('f', 'e') for group in groups for c in group):
+            expected = None
+        if expected is not None and isinstance(result, (float, int)) and not isinstance(result, bool):
+            status = 'ok' if abs(result - expected) <= 1e-6 else 'mismatch'
+        print('__BIND_RESULT__' + json.dumps(dict(operation=operation, binding_ids=ids,
+              claimed=result, expected=expected, status=status), ensure_ascii=False, default=str) + '__')
+        return result
+
+    def ref(self, binding_id):
+        binding = self._lookup(binding_id)
+        cells = self._cells(binding)
+        if cells[-1].row - cells[0].row + 1 != len(cells):
+            raise ValueError('Noncontiguous binding. Use context.read() to preserve exclusions.')
+        self._mark_access(binding, cells, reference=True)
+        first, last = cells[0].coordinate, cells[-1].coordinate
+        return first if first == last else first + ':' + last
+
+"""
+    return source + f'context = _BindingContext({bindings!r})\n'
+
+
+@lru_cache(maxsize=4)
+def _source(mode, binding_text=''):
     if mode not in ('header', 'hierarchical'):
         raise ValueError('Unknown grounding mode')
-    return inspect.getsource(_make_binder) + f"\nbind_cells = _make_binder({mode!r}, True)\n"
+    bindings = json.loads(binding_text) if binding_text else []
+    context = _context_source(bindings) if bindings else ''
+    return context + inspect.getsource(_make_binder) + f"\nbind_cells = _make_binder({mode!r}, True)\n"
 
 
-def inject_grounding(code, mode):
+def inject_grounding(code, mode, bindings=None):
     if mode == 'off':
         return code
     # Keep future imports at the start of independent programs.
@@ -114,7 +223,23 @@ def inject_grounding(code, mode):
             if isinstance(node, ast.ImportFrom) and node.module == '__future__':
                 offset = node.end_lineno
     lines = code.splitlines(keepends=True)
-    return ''.join(lines[:offset]) + '\n' + _source(mode) + ''.join(lines[offset:])
+    binding_text = json.dumps(bindings or [], ensure_ascii=False, sort_keys=True, default=str)
+    source = _source(mode, binding_text)
+    if bindings and re.search(r'(?m)^\s*(?:from\s+context\s+import|import\s+context\b)', code):
+        # Some generated programs explicitly import the preinstalled object.
+        # Refresh the alias for the current set of bindings in a persistent kernel.
+        source += """
+import sys as _binding_sys
+from types import ModuleType as _BindingModule
+_binding_module = _BindingModule('context')
+_binding_module.context = context
+_binding_module.read = context.read
+_binding_module.values = context.values
+_binding_module.ref = context.ref
+_binding_module.report_result = context.report_result
+_binding_sys.modules['context'] = _binding_module
+"""
+    return ''.join(lines[:offset]) + '\n' + source + ''.join(lines[offset:])
 
 
 def collect_bindings(output, events, stage):

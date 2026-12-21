@@ -14,6 +14,7 @@ from ..eval.spreadsheet_modes import VERSIONS
 from .single_agent import SingleAgent, workbook_overview
 from ..sheet_ground import inject_grounding, collect_bindings
 from ..trial_audit import audit_trial, TrialMismatch
+from ..ecv import binding_access_report, binding_result_report, collect_binding_access
 
 
 TASK_PROMPT = '''Complete the following spreadsheet task.
@@ -75,6 +76,7 @@ class SpreadSheetSolver:
             mode = self.agent.grounding_mode
             verify = self.agent.enable_execution_verification
             isolated = verify or self.agent.enable_region_probe or mode != 'off'
+            bindings = []
             source = source_dir / data['input_file']
             if isolated:
                 data['isolated_inputs'] = True
@@ -85,7 +87,7 @@ class SpreadSheetSolver:
                                                overview=workbook_overview(source_dir / data['input_file'])))
 
             def execute_submission(content):
-                code = inject_grounding(extract_code(content), mode)
+                code = inject_grounding(extract_code(content), mode, bindings)
                 ast.parse(code)
                 # Keep temporary trial files out of offline scoring, even on failure.
                 with ExitStack() as trial:
@@ -96,6 +98,10 @@ class SpreadSheetSolver:
                         output = submission_client.execute(code)
                     if mode != 'off':
                         output = collect_bindings(output, data['events'], 'trial')
+                    trial_events = []
+                    if bindings:
+                        output = collect_binding_access(output, trial_events, 'trial')
+                        data['events'].extend(trial_events)
                     if python_execution_failed(output):
                         raise RuntimeError(concise_python_output(output, 1800))
                     if not zipfile.is_zipfile(target):
@@ -107,12 +113,23 @@ class SpreadSheetSolver:
                         if report['errors']:
                             raise TrialMismatch('Trial mismatch. Check the expected area and changed cells. '
                                                 + json.dumps(report, ensure_ascii=False))
+                    if verify and bindings:
+                        access_report = binding_access_report(trial_events, bindings, 'trial')
+                        result_report = binding_result_report(trial_events, bindings, 'trial')
+                        data['events'].append(dict(kind='binding_access_audit',
+                                                   access=access_report, result=result_report))
+                        if access_report['errors'] or result_report['errors']:
+                            target.unlink(missing_ok=True)
+                            raise TrialMismatch(
+                                'Binding execution mismatch. ' + json.dumps(
+                                    dict(access=access_report, result=result_report), ensure_ascii=False))
                     return dict(output=output[-1800:], workbook=target.name)
 
             response = self.agent.run(prompt, mounts, data['messages'], data['events'],
                                       None, submit=execute_submission,
-                                      question=data['instruction'])
-            data['solution'] = inject_grounding(extract_code(response), mode)
+                                      question=data['instruction'], binding_state=bindings)
+            data['solution'] = inject_grounding(extract_code(response), mode, bindings)
+            data['bindings'] = list(bindings)
             ast.parse(data['solution'])
             # Fresh kernels keep exploratory variables out of formal execution;
             # the saved solution contains its own helper when enabled.

@@ -205,6 +205,7 @@ class RealHiTSolver:
         from pathlib import Path
         from .single_agent import workbook_overview
         messages, events = [], []
+        bindings = []
         trace = dict(variant=variant, FileName=filename, messages=messages, events=events)
         data.setdefault('runs', []).append(trace)
         workbook = Path(data['real_dir']).resolve() / f'{filename}.xlsx'
@@ -216,7 +217,8 @@ class RealHiTSolver:
                   'Use tools to obtain the relevant evidence and calculate as needed. '
                   'When ready, submit your final answer in the following format.\n' + Answer_Prompt[kind])
         content = self.agent.run(prompt, {str(workbook.parent): '/mnt/data/input'}, messages, events,
-                                 None, question=data['Question'])
+                                 None, question=data['Question'], binding_state=bindings)
+        trace['bindings'] = list(bindings)
         # Use the original benchmark parser, which also accepts bare answers such
         # as "No". A missing label must not turn a valid answer into an API failure.
         if not get_final_answer(content).strip():

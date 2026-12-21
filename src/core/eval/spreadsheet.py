@@ -57,6 +57,10 @@ def run_solution_one_data(data, client, runs_name, *, eval_version='augment', ca
                 if data.get('grounding_mode', 'off') != 'off':
                     from ..sheet_ground import collect_bindings
                     execution = collect_bindings(execution, data['events'], f'formal_{case_index + 1}')
+                if data.get('bindings'):
+                    # Only record telemetry. Formal scoring must use the generated workbook.
+                    from ..ecv import collect_binding_access
+                    execution = collect_binding_access(execution, data['events'], f'formal_{case_index + 1}')
                 data['execution_results'].append(execution)
                 if isinstance(execution, str) and ('Traceback (most recent call last)' in execution
                                                    or re.search(r'\bTraceback\b.*\(most recent call last\)', execution)):
