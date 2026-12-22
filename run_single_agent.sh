@@ -17,6 +17,8 @@ AGENT_POLICY="legacy"  # legacy / autonomous / agenda
 # realhit     = RealHiTBench，2384题
 # spreadsheet = SpreadsheetBench，原始912题
 # verified    = SpreadsheetBench Verified，完整400题
+# all_912_clean = SpreadsheetBench，清洗后的800题
+# verified_400_clean = SpreadsheetBench Verified，清洗后的376题
 # DATASETS=(realhit spreadsheet verified)
 # DATASETS=(realhit)
 DATASETS=(verified)
@@ -92,7 +94,7 @@ fi
 declare -A SEEN_DATASETS=()
 for DATASET in "${DATASETS[@]}"; do
   case "$DATASET" in
-    realhit|spreadsheet|verified) ;;
+    realhit|spreadsheet|verified|all_912_clean|verified_400_clean) ;;
     spreadsheet_400) DATASET="verified" ;;
     *) echo "不支持的数据集：$DATASET" >&2; exit 1 ;;
   esac
@@ -110,7 +112,9 @@ for DATASET in "${DATASETS[@]}"; do
   case "$DATASET" in
     realhit) PREFIX="realhitbench_2384" ;;
     spreadsheet) PREFIX="spreadsheetbench_all912" ;;
+    all_912_clean) PREFIX="spreadsheetbench_all912_clean" ;;
     verified|spreadsheet_400) PREFIX="spreadsheetbench_verified400" ;;
+    verified_400_clean) PREFIX="spreadsheetbench_verified400_clean" ;;
   esac
   RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}__${RUN_TAG}"
 

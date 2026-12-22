@@ -15,6 +15,13 @@ from core.eval.spreadsheet_recalc import FormulaCache, MODES, sha256
 from core.run_store import save_json
 
 DATA_ROOT = Path(__file__).resolve().parent / 'data'
+DATASET_METADATA = {
+    'spreadsheet': 'spreadsheet.json',
+    'verified': 'spreadsheet_400.json',
+    'spreadsheet_400': 'spreadsheet_400.json',
+    'all_912_clean': 'spreadsheet_clean.json',
+    'verified_400_clean': 'spreadsheet_400_clean.json',
+}
 _WORKER_CACHE = None
 
 
@@ -44,7 +51,7 @@ def evaluate_run(results_dir, dataset, modes=('augment',), *, data_root=DATA_ROO
             if (root / name).exists() and not overwrite:
                 raise FileExistsError(f'{root / name} already exists; --overwrite replaces only selected modes')
     tasks = spreadsheet_tasks(dataset, data_dir=Path(data_root))
-    metadata = Path(data_root) / ('spreadsheet.json' if dataset == 'spreadsheet' else 'spreadsheet_400.json')
+    metadata = Path(data_root) / DATASET_METADATA[dataset]
     trace = root / 'spreadsheet.jsonl'
     metadata_hash, trace_hash = sha256(metadata), sha256(trace) if trace.is_file() else None
     needs_cache = any(mode in MODES for mode in modes)
@@ -98,7 +105,7 @@ def evaluate_run(results_dir, dataset, modes=('augment',), *, data_root=DATA_ROO
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--results_dir', required=True, type=Path)
-    parser.add_argument('--dataset', choices=['spreadsheet', 'verified', 'spreadsheet_400'], default='spreadsheet')
+    parser.add_argument('--dataset', choices=list(DATASET_METADATA), default='spreadsheet')
     parser.add_argument('--dataset_root', type=Path, default=DATA_ROOT)
     parser.add_argument('--eval_version', choices=VERSIONS, default='augment')
     parser.add_argument('--all_modes', action='store_true', help='Score all four modes with one shared recalculation cache')

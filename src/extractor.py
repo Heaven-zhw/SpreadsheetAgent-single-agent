@@ -50,7 +50,9 @@ def get_files_realhit():
 
 def get_structure():
 
-    data = get_files_spreadsheet() if args.dataset in ('spreadsheet', 'verified') else get_files_realhit()
+    data = get_files_spreadsheet() if args.dataset in (
+        'spreadsheet', 'verified', 'all_912_clean', 'verified_400_clean'
+    ) else get_files_realhit()
 
     extractor = EXTRACTOR[args.extractor](**args.__dict__)
 
@@ -74,7 +76,9 @@ if __name__ == "__main__":
     parser.add_argument('-f', '--force', action='store_true')
 
     parser.add_argument('-e', '--extractor', type=str, default='yaml_desc_verify', choices=list(EXTRACTOR.keys()))
-    parser.add_argument('-d', '--dataset', type=str, default="spreadsheet", choices=['spreadsheet', 'verified', 'realhit'])
+    parser.add_argument('-d', '--dataset', type=str, default="spreadsheet",
+                        choices=['spreadsheet', 'verified', 'all_912_clean',
+                                 'verified_400_clean', 'realhit'])
     parser.add_argument('--task_ids', nargs='+', help='Optional task IDs for a smoke test')
 
     parser.add_argument('-s', '--suffix', type=str, default='debug')

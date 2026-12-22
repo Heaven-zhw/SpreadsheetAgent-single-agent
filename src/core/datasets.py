@@ -16,13 +16,23 @@ def _case_file(folder, index, identity, suffix):
 
 def spreadsheet_tasks(dataset='spreadsheet', task_ids=None, data_dir=None):
     data_dir = Path(data_dir) if data_dir else Path(__file__).resolve().parents[1] / 'data'
-    verified = dataset in ('verified', 'spreadsheet_400')
-    if verified:
+    verified = dataset in ('verified', 'spreadsheet_400', 'verified_400_clean')
+    if dataset == 'all_912_clean':
+        root = data_dir / 'spreadsheet_clean'
+        metadata = data_dir / 'spreadsheet_clean.json'
+        clean = True
+    elif dataset == 'verified_400_clean':
+        root = data_dir / 'spreadsheet_400_clean'
+        metadata = data_dir / 'spreadsheet_400_clean.json'
+        clean = True
+    elif verified:
         root = data_dir / 'spreadsheet_400'
         metadata = data_dir / 'spreadsheet_400.json'
+        clean = False
     else:
         root = data_dir
         metadata = root / 'spreadsheet.json'
+        clean = False
 
     records = json.loads(metadata.read_text())
     selected = set(map(str, task_ids)) if task_ids else None
@@ -35,9 +45,9 @@ def spreadsheet_tasks(dataset='spreadsheet', task_ids=None, data_dir=None):
         record = dict(record)
         if selected and str(record['id']) not in selected:
             continue
-        # Verified metadata retains its upstream "spreadsheet/<id>" value;
-        # the local clean release is stored directly at spreadsheet_400/<id>.
-        folder = root / str(record['id']) if verified else root / record['spreadsheet_path']
+        # Metadata retains its upstream "spreadsheet/<id>" value while the
+        # materialized release stores each task directly under its dataset root.
+        folder = root / str(record['id']) if verified or clean else root / record['spreadsheet_path']
         if verified:
             initial = [p for p in folder.glob('*.xlsx') if p.stem.endswith(('_init', '_initial'))
                        or p.stem in ('init', 'initial')]

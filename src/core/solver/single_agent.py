@@ -504,8 +504,14 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
     policy = getattr(args, 'agent_policy', 'agenda')
     source_root = Path(__file__).resolve().parents[2]
     data_root = Path(data_dir) if data_dir else source_root / 'data'
-    metadata = data_root / {'verified': 'spreadsheet_400.json', 'spreadsheet_400': 'spreadsheet_400.json', 'spreadsheet': 'spreadsheet.json',
-                            'realhit': 'realhit.json'}[dataset]
+    metadata = data_root / {
+        'verified': 'spreadsheet_400.json',
+        'spreadsheet_400': 'spreadsheet_400.json',
+        'spreadsheet': 'spreadsheet.json',
+        'all_912_clean': 'spreadsheet_clean.json',
+        'verified_400_clean': 'spreadsheet_400_clean.json',
+        'realhit': 'realhit.json',
+    }[dataset]
     paths = set()
     for task in tasks:
         if not isinstance(task, dict) or 'real_dir' not in task:

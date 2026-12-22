@@ -88,7 +88,9 @@ if __name__ == "__main__":
 
     parser.add_argument('--url', default=os.getenv('MODEL_API_URL', 'http://10.26.33.94:8881/v1'))
     parser.add_argument('--code_exec_url', type=str, default="127.0.0.1:18087")
-    parser.add_argument('--dataset', choices=['spreadsheet', 'verified', 'spreadsheet_400'], default='spreadsheet')
+    parser.add_argument('--dataset', choices=['spreadsheet', 'verified', 'spreadsheet_400',
+                                              'all_912_clean', 'verified_400_clean'],
+                        default='spreadsheet')
     parser.add_argument('--eval_version', choices=VERSIONS, default='augment')
     parser.add_argument('--eval_soffice', default=None, help='LibreOffice binary for recalculating output copies')
     parser.add_argument('--task_ids', nargs='+', help='Optional task IDs for a smoke test')
