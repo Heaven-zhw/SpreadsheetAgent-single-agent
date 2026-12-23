@@ -32,3 +32,6 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# 文档目录
+/docs/
