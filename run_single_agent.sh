@@ -26,6 +26,8 @@ ENABLE_EXECUTION_VERIFICATION="${ENABLE_EXECUTION_VERIFICATION:-0}"
 # realhit     = RealHiTBench，2384题
 # spreadsheet = SpreadsheetBench，原始912题
 # verified    = SpreadsheetBench Verified，完整400题
+# all_912_clean = SpreadsheetBench，清洗后的800题
+# verified_400_clean = SpreadsheetBench Verified，清洗后的376题
 # DATASETS=(realhit spreadsheet verified)
 DATASETS=(realhit_complex_800 spreadsheet_400_complex)
 # DATASETS=(verified)
@@ -115,7 +117,7 @@ fi
 declare -A SEEN_DATASETS=()
 for DATASET in "${DATASETS[@]}"; do
   case "$DATASET" in
-    realhit|realhit_complex_800|spreadsheet|verified|spreadsheet_400_complex) ;;
+    realhit|realhit_complex_800|spreadsheet|verified|spreadsheet_400_complex|all_912_clean|verified_400_clean) ;;
     spreadsheet_400) DATASET="verified" ;;
     *) echo "不支持的数据集：$DATASET" >&2; exit 1 ;;
   esac
@@ -134,7 +136,9 @@ for DATASET in "${DATASETS[@]}"; do
     realhit) PREFIX="realhitbench_2384" ;;
     realhit_complex_800) PREFIX="realhitbench_complex_800" ;;
     spreadsheet) PREFIX="spreadsheetbench_all912" ;;
+    all_912_clean) PREFIX="spreadsheetbench_all912_clean" ;;
     verified|spreadsheet_400) PREFIX="spreadsheetbench_verified400" ;;
+    verified_400_clean) PREFIX="spreadsheetbench_verified400_clean" ;;
     spreadsheet_400_complex) PREFIX="spreadsheetbench_complex" ;;
   esac
   EXTRA_ARGS=()

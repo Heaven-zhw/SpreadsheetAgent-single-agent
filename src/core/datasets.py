@@ -16,16 +16,34 @@ def _case_file(folder, index, identity, suffix):
 
 def spreadsheet_tasks(dataset='spreadsheet', task_ids=None, data_dir=None):
     data_dir = Path(data_dir) if data_dir else Path(__file__).resolve().parents[1] / 'data'
-    verified = dataset in ('verified', 'spreadsheet_400', 'spreadsheet_400_complex')
-    if dataset == 'spreadsheet_400_complex':
+    # The clean releases are materialized copies with one task directory per
+    # ID.  Their metadata still keeps the upstream ``spreadsheet/<id>`` path,
+    # so they need the same direct-directory handling as Verified.
+    if dataset == 'all_912_clean':
+        root = data_dir / 'spreadsheet_clean'
+        metadata = data_dir / 'spreadsheet_clean.json'
+        materialized = True
+        verified_layout = False
+    elif dataset == 'verified_400_clean':
+        root = data_dir / 'spreadsheet_400_clean'
+        metadata = data_dir / 'spreadsheet_400_clean.json'
+        materialized = True
+        verified_layout = True
+    elif dataset == 'spreadsheet_400_complex':
         root = data_dir / 'spreadsheet_400_complex'
         metadata = data_dir / 'spreadsheet_400_complex.json'
-    elif verified:
+        materialized = False
+        verified_layout = True
+    elif dataset in ('verified', 'spreadsheet_400'):
         root = data_dir / 'spreadsheet_400'
         metadata = data_dir / 'spreadsheet_400.json'
+        materialized = False
+        verified_layout = True
     else:
         root = data_dir
         metadata = root / 'spreadsheet.json'
+        materialized = False
+        verified_layout = False
 
     records = json.loads(metadata.read_text())
     selected = set(map(str, task_ids)) if task_ids else None
@@ -38,10 +56,11 @@ def spreadsheet_tasks(dataset='spreadsheet', task_ids=None, data_dir=None):
         record = dict(record)
         if selected and str(record['id']) not in selected:
             continue
-        # Verified metadata retains its upstream "spreadsheet/<id>" value;
-        # the local clean release is stored directly at spreadsheet_400/<id>.
-        folder = root / str(record['id']) if verified else root / record['spreadsheet_path']
-        if verified:
+        # Metadata retains its upstream "spreadsheet/<id>" value while
+        # materialized releases store each task directly under their root.
+        folder = (root / str(record['id']) if materialized or verified_layout
+                  else root / record['spreadsheet_path'])
+        if verified_layout:
             initial = [p for p in folder.glob('*.xlsx') if p.stem.endswith(('_init', '_initial'))
                        or p.stem in ('init', 'initial')]
             golden = [p for p in folder.glob('*.xlsx') if p.stem.endswith('_golden')

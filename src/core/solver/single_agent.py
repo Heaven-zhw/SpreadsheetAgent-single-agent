@@ -704,8 +704,16 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
     qa = dataset in ('realhit', 'realhit_complex_800')
     source_root = Path(__file__).resolve().parents[2]
     data_root = Path(data_dir) if data_dir else source_root / 'data'
-    metadata = data_root / {'verified': 'spreadsheet_400.json', 'spreadsheet_400': 'spreadsheet_400.json', 'spreadsheet_400_complex': 'spreadsheet_400_complex.json', 'spreadsheet': 'spreadsheet.json',
-                            'realhit': 'realhit.json', 'realhit_complex_800': 'realhit_complex_800.json'}[dataset]
+    metadata = data_root / {
+        'verified': 'spreadsheet_400.json',
+        'spreadsheet_400': 'spreadsheet_400.json',
+        'spreadsheet_400_complex': 'spreadsheet_400_complex.json',
+        'all_912_clean': 'spreadsheet_clean.json',
+        'verified_400_clean': 'spreadsheet_400_clean.json',
+        'spreadsheet': 'spreadsheet.json',
+        'realhit': 'realhit.json',
+        'realhit_complex_800': 'realhit_complex_800.json',
+    }[dataset]
     paths = set()
     for task in tasks:
         if not isinstance(task, dict) or 'real_dir' not in task:
