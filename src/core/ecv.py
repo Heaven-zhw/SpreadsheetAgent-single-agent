@@ -42,6 +42,10 @@ def binding_access_report(events, bindings, stage):
     """Check that confirmed bindings were actually read and remained usable."""
     expected = {binding.get('binding_id'): binding for binding in bindings
                 if binding.get('binding_id')}
+    if not expected:
+        return dict(stage=stage, status='not_applicable', expected_bindings=[], accessed_bindings=[],
+                    missing_bindings=[], accesses=[], alignment={'aligned': None, 'rows_by_binding': {}},
+                    errors=[], warnings=[])
     actual = [event for event in events
               if event.get('kind') == 'binding_access' and event.get('stage') == stage]
     actual_ids = {event['binding_id'] for event in actual if isinstance(event.get('binding_id'), str)}
@@ -57,18 +61,34 @@ def binding_access_report(events, bindings, stage):
             continue
         count = event.get('record_count')
         if not isinstance(count, int) or count < 1:
-            errors.append('empty_binding_access')
+            warnings.append('empty_binding_access')
         if isinstance(count, int) and count != binding.get('record_count'):
             warnings.append('binding_record_count_changed')
+        if event.get('data_range') and event.get('data_range') != binding.get('data_range'):
+            warnings.append('binding_range_changed')
+        if event.get('candidate_id') != binding.get('candidate_id'):
+            warnings.append('candidate_id_changed')
+        if event.get('excel_rows') and binding.get('excel_rows'):
+            if event['excel_rows'] != binding['excel_rows']:
+                warnings.append('excel_rows_changed')
+    rows_by_binding = {event.get('binding_id'): event.get('excel_rows', []) for event in actual
+                       if event.get('binding_id')}
+    row_values = [tuple(rows) for rows in rows_by_binding.values() if rows]
+    alignment = dict(aligned=(len(set(row_values)) <= 1 if row_values else None),
+                     rows_by_binding=rows_by_binding)
+    if alignment['aligned'] is False:
+        warnings.append('multi_column_row_misalignment')
     return dict(stage=stage, expected_bindings=sorted(expected), accessed_bindings=sorted(actual_ids),
                 missing_bindings=missing,
-                accesses=actual, errors=sorted(set(errors)), warnings=sorted(set(warnings)))
+                accesses=actual, alignment=alignment, errors=sorted(set(errors)), warnings=sorted(set(warnings)))
 
 
 def binding_result_report(events, bindings, stage):
     """Check one Python execution. Keep only the last claim for each calculation."""
     expected = {binding.get('binding_id'): binding for binding in bindings
                 if binding.get('binding_id')}
+    if not expected:
+        return dict(stage=stage, status='not_applicable', alignment={'aligned': None}, errors=[], warnings=[])
     accesses = [event for event in events
                 if event.get('kind') == 'binding_access' and event.get('stage') == stage]
     results = {}
@@ -82,13 +102,18 @@ def binding_result_report(events, bindings, stage):
         if binding is None:
             continue
         if not access.get('data_range') or not isinstance(access.get('record_count'), int):
-            errors.append(dict(type='invalid_binding_access', binding_id=access.get('binding_id')))
+            warnings.append(dict(type='invalid_binding_access', binding_id=access.get('binding_id')))
         elif access.get('data_range') != binding.get('data_range'):
             warnings.append(dict(type='binding_range_changed', binding_id=access.get('binding_id'),
                                  declared=binding.get('data_range'), actual=access.get('data_range')))
     for result in results.values():
         if result.get('status') == 'mismatch':
-            errors.append(dict(type='binding_result_mismatch', operation=result.get('operation'),
-                               binding_ids=result.get('binding_ids', []),
-                               claimed=result.get('claimed'), expected=result.get('expected')))
+            warnings.append(dict(type='binding_result_mismatch', operation=result.get('operation'),
+                                 binding_ids=result.get('binding_ids', []),
+                                 candidate_ids=result.get('candidate_ids', []),
+                                 claimed=result.get('claimed'), expected=result.get('expected')))
+        if result.get('status') == 'unverified':
+            warnings.append(dict(type='binding_result_unverified', operation=result.get('operation'),
+                                 reason=result.get('verification_reason'),
+                                 aligned=result.get('aligned')))
     return dict(stage=stage, errors=errors, warnings=warnings)

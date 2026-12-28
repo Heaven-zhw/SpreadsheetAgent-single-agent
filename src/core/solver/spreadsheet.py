@@ -13,8 +13,9 @@ from ..eval.spreadsheet import run_solution_one_data
 from ..eval.spreadsheet_modes import VERSIONS
 from .single_agent import SingleAgent, workbook_overview
 from ..sheet_ground import inject_grounding, collect_bindings
-from ..trial_audit import audit_trial, TrialMismatch
+from ..trial_audit import TrialMismatch
 from ..ecv import binding_access_report, binding_result_report, collect_binding_access
+from ..output_audit import audit_output
 
 
 TASK_PROMPT = '''Complete the following spreadsheet task.
@@ -75,7 +76,8 @@ class SpreadSheetSolver:
             output_dir.chmod(0o777)
             mode = self.agent.grounding_mode
             verify = self.agent.enable_execution_verification
-            isolated = verify or self.agent.enable_region_probe or mode != 'off'
+            output_audit_enabled = self.agent.enable_output_audit
+            isolated = verify or output_audit_enabled or self.agent.enable_region_probe or mode != 'off'
             bindings = []
             source = source_dir / data['input_file']
             if isolated:
@@ -106,19 +108,27 @@ class SpreadSheetSolver:
                         raise RuntimeError(concise_python_output(output, 1800))
                     if not zipfile.is_zipfile(target):
                         raise RuntimeError('The submitted program did not create a valid output XLSX at the requested path')
+                    if output_audit_enabled:
+                        artifact = audit_output(source, target, answer_position=data['answer_position'],
+                                                answer_sheet=data.get('answer_sheet', ''),
+                                                instruction=data['instruction'], bindings=bindings)
+                        audit_event = dict(artifact)
+                        audit_event['artifact_kind'] = audit_event.get('kind')
+                        audit_event['kind'] = 'output_audit'
+                        data['events'].append(audit_event)
+                        if artifact['errors']:
+                            target.unlink(missing_ok=True)
+                            raise TrialMismatch('Output audit failed. ' + json.dumps(artifact, ensure_ascii=False))
                     if verify:
-                        report = audit_trial(source, target, data['answer_position'],
-                                             data.get('answer_sheet'), data['instruction'])
-                        data['events'].append(dict(kind='trial_audit', **report))
-                        if report['errors']:
-                            raise TrialMismatch('Trial mismatch. Check the expected area and changed cells. '
-                                                + json.dumps(report, ensure_ascii=False))
-                    if verify and bindings:
                         access_report = binding_access_report(trial_events, bindings, 'trial')
                         result_report = binding_result_report(trial_events, bindings, 'trial')
                         data['events'].append(dict(kind='binding_access_audit',
                                                    access=access_report, result=result_report))
-                        if access_report['errors'] or result_report['errors']:
+                        soft_findings = access_report.get('warnings', []) + result_report.get('warnings', [])
+                        if self.agent.strict_execution_verification and (
+                                access_report['errors'] or result_report['errors'] or
+                                [item for item in soft_findings
+                                 if item != 'binding_not_used']):
                             target.unlink(missing_ok=True)
                             raise TrialMismatch(
                                 'Binding execution mismatch. ' + json.dumps(
@@ -135,6 +145,7 @@ class SpreadSheetSolver:
             # the saved solution contains its own helper when enabled.
             data['fresh_test_kernel'] = True
             data['code_exec_url'] = self.agent.code_exec_url
+            data['enable_output_audit'] = output_audit_enabled
             data = run_solution_one_data(data, None, self.suffix,
                                          eval_version=self.eval_version, cache=self.eval_cache)
             errors = [e for e in data.get('execution_errors', []) if e]

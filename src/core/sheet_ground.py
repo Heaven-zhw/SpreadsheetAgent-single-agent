@@ -151,12 +151,32 @@ class _BindingContext:
         return [cell.value for cell in self.read(binding_id)]
 
     def _mark_access(self, binding, cells, reference=False):
+        if not cells:
+            raise ValueError('Binding contains no cells')
         actual_range = cells[0].coordinate + ':' + cells[-1].coordinate
         print('__BIND_ACCESS__' + json.dumps(dict(binding_id=binding.get('binding_id'),
+              candidate_id=binding.get('candidate_id'), sheet=binding.get('sheet'),
+              excel_rows=[cell.row for cell in cells],
               data_range=actual_range, declared_data_range=binding.get('data_range'),
               record_count=len(cells), reference=reference,
               value_digest=hashlib.sha256(json.dumps([cell.value for cell in cells],
               ensure_ascii=False, default=str, separators=(',', ':')).encode()).hexdigest())) + '__')
+
+    def records(self, binding_ids):
+        '''Return values keyed by their original Excel row numbers.
+
+        This avoids silently pairing independent lists when columns have blank,
+        excluded, or differently bounded records.
+        '''
+        ids = [binding_ids] if isinstance(binding_ids, str) else list(binding_ids or [])
+        selected = [self._lookup(key) for key in ids]
+        by_row = {}
+        for binding in selected:
+            cells = self._cells(binding)
+            self._mark_access(binding, cells)
+            for cell in cells:
+                by_row.setdefault(cell.row, {'excel_row': cell.row})[binding['binding_id']] = cell.value
+        return [by_row[row] for row in sorted(by_row)]
 
     def report_result(self, result, operation='unverified', binding_ids=None):
         ids = [binding_ids] if isinstance(binding_ids, str) else list(binding_ids or self._bindings)
@@ -166,29 +186,47 @@ class _BindingContext:
         numeric = [[value for value in group if isinstance(value, (int, float)) and not isinstance(value, bool)]
                    for group in values]
         expected = None
-        if operation == 'sum' and len(numeric) == 1:
+        eligible = all(binding.get('scope', 'all_records') == 'all_records'
+                       and not binding.get('exclude_labels') for binding in
+                       [self._bindings[key] for key in ids])
+        aligned = True
+        if len(groups) > 1:
+            row_sets = [{cell.row for cell in group} for group in groups]
+            aligned = all(rows == row_sets[0] for rows in row_sets[1:])
+        if any(any(c.row != first.row + index for index, c in enumerate(group))
+               for group in groups if group for first in group[:1]):
+            eligible = False
+        if len(groups) > 1 and not aligned:
+            eligible = False
+        if operation == 'sum' and len(numeric) == 1 and eligible:
             expected = sum(numeric[0])
-        elif operation == 'count' and len(numeric) == 1:
+        elif operation == 'count' and len(numeric) == 1 and eligible:
             expected = len(numeric[0])
-        elif operation in ('mean', 'average') and len(numeric) == 1 and numeric[0]:
+        elif operation in ('mean', 'average') and len(numeric) == 1 and numeric[0] and eligible:
             expected = sum(numeric[0]) / len(numeric[0])
-        elif operation == 'min' and len(numeric) == 1 and numeric[0]:
+        elif operation == 'min' and len(numeric) == 1 and numeric[0] and eligible:
             expected = min(numeric[0])
-        elif operation == 'max' and len(numeric) == 1 and numeric[0]:
+        elif operation == 'max' and len(numeric) == 1 and numeric[0] and eligible:
             expected = max(numeric[0])
-        elif operation == 'difference' and len(numeric) == 2:
+        elif operation == 'difference' and len(numeric) == 2 and eligible and aligned:
             expected = sum(numeric[0]) - sum(numeric[1])
-        elif operation == 'ratio' and len(numeric) == 2 and sum(numeric[1]) != 0:
+        elif operation == 'ratio' and len(numeric) == 2 and eligible and aligned and sum(numeric[1]) != 0:
             expected = sum(numeric[0]) / sum(numeric[1])
-        elif operation == 'percentage' and len(numeric) == 2 and sum(numeric[1]) != 0:
+        elif operation == 'percentage' and len(numeric) == 2 and eligible and aligned and sum(numeric[1]) != 0:
             expected = 100 * sum(numeric[0]) / sum(numeric[1])
         status = 'unverified'
         if any(c.data_type in ('f', 'e') for group in groups for c in group):
             expected = None
         if expected is not None and isinstance(result, (float, int)) and not isinstance(result, bool):
             status = 'ok' if abs(result - expected) <= 1e-6 else 'mismatch'
+        if expected is None and status == 'unverified':
+            reason = 'filtered_or_noncontiguous_or_formula_or_ambiguous_operation'
+        else:
+            reason = None
         print('__BIND_RESULT__' + json.dumps(dict(operation=operation, binding_ids=ids,
-              claimed=result, expected=expected, status=status), ensure_ascii=False, default=str) + '__')
+              candidate_ids=[self._bindings[key].get('candidate_id') for key in ids],
+              claimed=result, expected=expected, status=status, verification_reason=reason,
+              aligned=aligned), ensure_ascii=False, default=str) + '__')
         return result
 
     def ref(self, binding_id):
@@ -206,7 +244,7 @@ class _BindingContext:
 
 @lru_cache(maxsize=4)
 def _source(mode, binding_text=''):
-    if mode not in ('header', 'hierarchical'):
+    if mode not in ('header', 'hierarchical', 'candidate'):
         raise ValueError('Unknown grounding mode')
     bindings = json.loads(binding_text) if binding_text else []
     context = _context_source(bindings) if bindings else ''
@@ -235,6 +273,7 @@ _binding_module = _BindingModule('context')
 _binding_module.context = context
 _binding_module.read = context.read
 _binding_module.values = context.values
+_binding_module.records = context.records
 _binding_module.ref = context.ref
 _binding_module.report_result = context.report_result
 _binding_sys.modules['context'] = _binding_module

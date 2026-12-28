@@ -21,6 +21,8 @@ AGENT_POLICY="${AGENT_POLICY:-legacy}"  # legacy / autonomous / agenda
 ENABLE_REGION_PROBE="${ENABLE_REGION_PROBE:-0}"
 GROUNDING_MODE="${GROUNDING_MODE:-off}"
 ENABLE_EXECUTION_VERIFICATION="${ENABLE_EXECUTION_VERIFICATION:-0}"
+STRICT_EXECUTION_VERIFICATION="${STRICT_EXECUTION_VERIFICATION:-0}"
+ENABLE_OUTPUT_AUDIT="${ENABLE_OUTPUT_AUDIT:-0}"
 
 # 按数组顺序依次运行；只跑一项或两项时，删除不需要的名称。
 # realhit     = RealHiTBench，2384题
@@ -88,10 +90,10 @@ case "$AGENT_POLICY" in
   *) echo "不支持的 AGENT_POLICY：$AGENT_POLICY" >&2; exit 1 ;;
 esac
 case "$GROUNDING_MODE" in
-  off|header|hierarchical) ;;
-  *) echo "GROUNDING_MODE 仅支持 off/header/hierarchical" >&2; exit 1 ;;
+  off|header|hierarchical|candidate) ;;
+  *) echo "GROUNDING_MODE 仅支持 off/header/hierarchical/candidate" >&2; exit 1 ;;
 esac
-if [[ ! "$ENABLE_REGION_PROBE$ENABLE_EXECUTION_VERIFICATION" =~ ^[01][01]$ ]]; then
+if [[ ! "$ENABLE_REGION_PROBE$ENABLE_EXECUTION_VERIFICATION$STRICT_EXECUTION_VERIFICATION$ENABLE_OUTPUT_AUDIT" =~ ^[01]{4}$ ]]; then
   echo "功能开关仅支持 0 或 1" >&2
   exit 1
 fi
@@ -103,6 +105,18 @@ fi
 if [[ "$GROUNDING_MODE" != off ]]; then
   COMMON_ARGS+=(--grounding_mode "$GROUNDING_MODE")
   FEATURE_TAG+="__${GROUNDING_MODE}"
+fi
+if [[ "$STRICT_EXECUTION_VERIFICATION" == 1 ]]; then
+  COMMON_ARGS+=(--strict_execution_verification)
+  FEATURE_TAG+="__strict_ecv"
+fi
+if [[ "$ENABLE_OUTPUT_AUDIT" == 1 ]]; then
+  COMMON_ARGS+=(--enable_output_audit)
+  FEATURE_TAG+="__output_audit"
+fi
+if [[ "$ENABLE_EXECUTION_VERIFICATION" == 1 ]]; then
+  COMMON_ARGS+=(--enable_execution_verification)
+  FEATURE_TAG+="__audit"
 fi
 case "$EVAL_VERSION" in
   augment|official|aug_recalc|offic_recalc) ;;
@@ -143,10 +157,6 @@ for DATASET in "${DATASETS[@]}"; do
   esac
   EXTRA_ARGS=()
   TAG="$FEATURE_TAG"
-  if [[ "$ENABLE_EXECUTION_VERIFICATION" == 1 && ( "$DATASET" != realhit* || "$GROUNDING_MODE" != off ) ]]; then
-    EXTRA_ARGS+=(--enable_execution_verification)
-    TAG+="__audit"
-  fi
   RUN_NAME="${PREFIX}__${MODEL_TAG}__${AGENT_POLICY}${TAG}__${RUN_TAG}"
 
   if [[ "$DATASET" == realhit* ]]; then

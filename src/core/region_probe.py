@@ -156,12 +156,13 @@ def probe_workbook(path, sheet_name, query='', requested_range=None):
         for candidate in candidates:
             counts[_norm(candidate['value'])].append(candidate['coordinate'])
         repeated = [[value, coords[:6]] for value, coords in counts.items() if len(coords) > 1]
-        return dict(sheet=sheet.title, query=query[:240], requested_range=requested_range,
+        result = dict(sheet=sheet.title, query=query[:240], requested_range=requested_range,
                     used_range=sheet.calculate_dimension(), merged_ranges=merges[:24],
                     header_candidates=candidates, repeated_headers=repeated[:6],
                     summary_rows=[dict(row=row, labels=summaries[row][:3]) for row in sorted(summaries)[:10]],
                     scan_truncated=scan_bottom < bottom, header_scan_end=min(top + 39, bottom),
                     note='Candidates only. Check the rows beyond a preview and confirm totals before aggregating.')
+        return result
     finally:
         book.close()
 
@@ -254,5 +255,71 @@ def resolve_binding(path, sheet_name, header_path, scope='all_records', requeste
                                              requested_range, exclude_labels)
         binding['path'] = path
         return binding
+    finally:
+        book.close()
+
+
+def candidate_bindings(path, sheet_name, query='', requested_range=None):
+    """Return deterministic, selectable binding declarations for candidate grounding.
+
+    Candidate IDs are derived from the original header coordinate.  This keeps a
+    selection reproducible when it is resolved in a fresh kernel while keeping
+    header paths and row boundaries under host-side control.
+    """
+    book = load_workbook(path, data_only=False)
+    try:
+        if sheet_name not in book.sheetnames:
+            raise ValueError(f'Unknown worksheet {sheet_name!r}. Available: {book.sheetnames}')
+        sheet = book[sheet_name]
+        bounds = _bounds(sheet, requested_range)
+        probe = probe_workbook(path, sheet_name, query, requested_range)
+        output = []
+        for item in probe.get('header_candidates', []):
+            coordinate = item.get('coordinate')
+            try:
+                cell = sheet[coordinate]
+                binding = resolve_binding_from_sheet(sheet, item['header_path'], 'all_records',
+                                                     requested_range, [])
+                rows = [int(coord.lstrip('ABCDEFGHIJKLMNOPQRSTUVWXYZ'))
+                        for coord in binding.get('coordinates', [])]
+                samples = []
+                for coord in binding.get('coordinates', [])[:3]:
+                    sample = sheet[coord]
+                    samples.append(dict(excel_row=sample.row, coordinate=sample.coordinate,
+                                        value=sample.value))
+                labels = [str(value)[:120] for value in item.get('header_path', [])]
+                output.append(dict(
+                    candidate_id=f'candidate_{cell.coordinate}',
+                    sheet=sheet.title,
+                    header_range=f'{get_column_letter(bounds[0])}{bounds[1]}:'
+                                 f'{get_column_letter(bounds[2])}{min(bounds[3], bounds[1] + 39)}',
+                    requested_range=requested_range or sheet.calculate_dimension(),
+                    header_cell=binding.get('header_cell', cell.coordinate),
+                    header_path=binding.get('header_path', item.get('header_path', [])),
+                    data_range=binding.get('data_range'),
+                    record_count=len(rows),
+                    excel_rows=rows,
+                    row_numbers=rows,
+                    nearby_labels=labels,
+                    sample_records=samples,
+                    boundary_note=binding.get('evidence', {}).get(
+                        'boundary_note', 'Continuous records below the selected header.') ,
+                    evidence=binding.get('evidence', {}),
+                    score=item.get('score', 0),
+                ))
+            except (KeyError, ValueError) as error:
+                # Keep an unusable candidate visible so the model can fall back to
+                # Python instead of silently selecting a different column.
+                output.append(dict(
+                    candidate_id=f'candidate_{coordinate}', sheet=sheet.title,
+                    header_range=f'{get_column_letter(bounds[0])}{bounds[1]}:'
+                                 f'{get_column_letter(bounds[2])}{min(bounds[3], bounds[1] + 39)}',
+                    requested_range=requested_range or sheet.calculate_dimension(),
+                    header_cell=coordinate, header_path=item.get('header_path', []),
+                    data_range=None, record_count=0, excel_rows=[], row_numbers=[],
+                    nearby_labels=item.get('header_path', []), sample_records=[],
+                    boundary_note=f'Candidate requires manual inspection: {error}',
+                    evidence={'candidate_error': str(error)}, score=item.get('score', 0)))
+        return output
     finally:
         book.close()

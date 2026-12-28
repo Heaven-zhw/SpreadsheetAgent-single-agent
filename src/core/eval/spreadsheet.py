@@ -71,6 +71,17 @@ def run_solution_one_data(data, client, runs_name, *, eval_version='augment', ca
                     import zipfile
                     if not zipfile.is_zipfile(processed_path):
                         raise RuntimeError('Final output is not a valid XLSX archive')
+                    if data.get('enable_output_audit'):
+                        from ..output_audit import audit_output
+                        input_path = os.path.join(data['real_dir'], input_file)
+                        report = audit_output(input_path, processed_path,
+                                              answer_position=data.get('answer_position', ''),
+                                              answer_sheet=data.get('answer_sheet', ''),
+                                              instruction=data.get('instruction', ''),
+                                              bindings=data.get('bindings'))
+                        data.setdefault('output_audits', []).append(report)
+                        if report.get('errors'):
+                            raise RuntimeError('Output audit failed: ' + str(report))
 
         except Exception:
             execution_error = traceback.format_exc()

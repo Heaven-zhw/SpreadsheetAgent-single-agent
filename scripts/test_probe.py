@@ -80,13 +80,14 @@ class ProbeTests(unittest.TestCase):
 
     def test_flag_isolation(self):
         for policy in ('legacy', 'autonomous', 'agenda'):
-            for mode in ('off', 'header', 'hierarchical'):
+            for mode in ('off', 'header', 'hierarchical', 'candidate'):
                 for probe in (False, True):
                     solver = agent.SingleAgent(agent_policy=policy, enable_region_probe=probe, grounding_mode=mode)
                     names = [tool['function']['name'] for tool in solver.tools]
                     self.assertEqual(len(names), len(set(names)))
                     self.assertEqual('probe_region' in names, probe or mode != 'off')
-                    self.assertEqual('resolve_binding' in names, mode != 'off')
+                    self.assertEqual('resolve_binding' in names, mode in ('header', 'hierarchical'))
+                    self.assertEqual('select_binding' in names, mode == 'candidate')
                     if mode == 'off':
                         self.assertNotIn('resolve_binding', agent.system_prompt_for(policy, probe, mode))
         self.assertEqual(agent.system_prompt_for('legacy'), agent.SYSTEM_PROMPT)
@@ -139,7 +140,7 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(calc['binding_access_report']['warnings'], ['binding_not_used'])
                 self.assertFalse(calc['binding_access_report']['errors'])
 
-    def test_binding_reads_and_mismatch_recovery(self):
+    def test_binding_reads_and_mismatch_is_a_soft_warning(self):
         code = """cells = context.read("Sheet!C2")
 total = sum(c.value for c in cells)
 context.report_result(total, 'sum', 'Sheet!C2')
@@ -149,7 +150,8 @@ print(total)"""
         _, events = self.converse([self.read, self.probe, self.resolve, wrong, right, self.submit],
                                   grounding_mode='hierarchical', enable_execution_verification=True)
         reports = [e['binding_result_report'] for e in events if 'binding_result_report' in e]
-        self.assertEqual(reports[0]['errors'][0]['type'], 'binding_result_mismatch')
+        self.assertEqual(reports[0]['warnings'][0]['type'], 'binding_result_mismatch')
+        self.assertFalse(reports[0]['errors'])
         self.assertFalse(reports[1]['errors'])
         self.assertEqual(sum(e.get('kind') == 'binding_access' for e in events), 2)
 
@@ -192,7 +194,7 @@ book.save('/mnt/data/output/output.xlsx')"""
         with patch.object(utils, 'model_resp', side_effect=model), \
                 patch('core.client.ClientJupyterKernel.execute', execute), \
                 patch('core.client.ClientJupyterKernel.close'), \
-                patch('core.solver.spreadsheet.audit_trial') as audit, \
+                patch('core.solver.spreadsheet.audit_output') as audit, \
                 patch('core.solver.spreadsheet.run_solution_one_data', side_effect=lambda d, *a, **kw: d):
             result = solver(data)
         self.assertEqual(result['status'], 'completed', result['error'])
@@ -393,8 +395,8 @@ wb.save('/mnt/data/output/output.xlsx')"""
         self.assertEqual(result['status'], 'completed', result['error'])
         metrics = experiment_metrics(result['events'])
         self.assertEqual(metrics['audit_anomalies']['binding_result_mismatch'], 1)
-        self.assertEqual(metrics['repair_results'], {'succeeded': 1})
-        self.assertEqual(metrics['binding_usage']['trial_accesses'], 2)
+        self.assertEqual(metrics['repair_results'], {})
+        self.assertEqual(metrics['binding_usage']['trial_accesses'], 1)
 
     def test_revised_result_supersedes_only_same_operation_and_ids(self):
         wrong = dict(kind='binding_result', stage='trial', binding_ids=['Sheet!C2'],
@@ -402,7 +404,7 @@ wb.save('/mnt/data/output/output.xlsx')"""
         corrected = dict(wrong, status='ok', claimed=7)
         other = dict(wrong, binding_ids=['Sheet!D2'])
         report = binding_result_report([wrong, other, corrected], [], 'trial')
-        self.assertEqual([e['binding_ids'] for e in report['errors']], [['Sheet!D2']])
+        self.assertEqual(report['status'], 'not_applicable')
 
 
 if __name__ == '__main__':

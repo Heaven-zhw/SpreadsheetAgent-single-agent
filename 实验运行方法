@@ -15,18 +15,35 @@ bash run_single_agent.sh
 ENABLE_REGION_PROBE=1 \
 bash run_single_agent.sh
 
-## B：普通表头定位
-# GROUNDING_MODE=header \
-# bash run_single_agent.sh
+# B：普通表头定位
+GROUNDING_MODE=header \
+bash run_single_agent.sh
 
 # C：多级表头定位
 GROUNDING_MODE=hierarchical \
 bash run_single_agent.sh
 
-# D：执行验证
+
+-------------
+# Candidate：候选绑定定位
+GROUNDING_MODE=candidate \
+bash run_single_agent.sh
+
+# D：执行一致性验证，默认软验证（ENABLE_EXECUTION_VERIFICATION=1单独开没有意义）
+GROUNDING_MODE=candidate \
 ENABLE_EXECUTION_VERIFICATION=1 \
 bash run_single_agent.sh
 
+# 独立 Output Audit
+ENABLE_OUTPUT_AUDIT=1 \
+bash run_single_agent.sh
+
+## probe + audit
+ENABLE_OUTPUT_AUDIT=1 \
+ENABLE_REGION_PROBE=1 \
+bash run_single_agent.sh
+
+-------------
 # E：区域感知 + 多级定位
 ENABLE_REGION_PROBE=1 \
 GROUNDING_MODE=hierarchical \
@@ -36,4 +53,19 @@ bash run_single_agent.sh
 ENABLE_REGION_PROBE=1 \
 GROUNDING_MODE=hierarchical \
 ENABLE_EXECUTION_VERIFICATION=1 \
+bash run_single_agent.sh
+
+
+
+
+# Full + Output Audit
+ENABLE_REGION_PROBE=1 \
+GROUNDING_MODE=hierarchical \
+ENABLE_EXECUTION_VERIFICATION=1 \
+ENABLE_OUTPUT_AUDIT=1 \
+bash run_single_agent.sh
+
+# 严格 ECV
+ENABLE_EXECUTION_VERIFICATION=1 \
+STRICT_EXECUTION_VERIFICATION=1 \
 bash run_single_agent.sh

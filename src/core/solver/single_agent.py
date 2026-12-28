@@ -90,7 +90,7 @@ The agenda is your revisable working state, not a correctness oracle or a tool-u
 
 TOOLS = [utils.read_excel_region_tool, utils.python_tool,
          utils.convert_excel_to_image_tool, utils.convert_excel_to_latex_tool]
-OPTIONAL_TOOLS = [utils.probe_region_tool, utils.resolve_binding_tool]
+OPTIONAL_TOOLS = [utils.probe_region_tool, utils.resolve_binding_tool, utils.select_binding_tool]
 # A constrained final action lets the model choose to finish while the server
 # enforces required tool parameters. This is not an extra agent/model call.
 TOOLS = json.loads(json.dumps(TOOLS))
@@ -153,14 +153,15 @@ def workbook_overview(path):
 
 def feature_options(args, dataset=None):
     mode = getattr(args, 'grounding_mode', 'off')
-    qa = dataset in ('realhit', 'realhit_complex_800')
     return dict(enable_region_probe=getattr(args, 'enable_region_probe', False), grounding_mode=mode,
-                enable_execution_verification=getattr(args, 'enable_execution_verification', False)
-                and (not qa or mode != 'off'))
+                enable_execution_verification=getattr(args, 'enable_execution_verification', False),
+                strict_execution_verification=getattr(args, 'strict_execution_verification', False),
+                enable_output_audit=getattr(args, 'enable_output_audit', False))
 
 
 def system_prompt_for(policy, enable_region_probe=False, grounding_mode='off',
-                      enable_execution_verification=False, workbook=True):
+                      enable_execution_verification=False, strict_execution_verification=False,
+                      enable_output_audit=False, workbook=True):
     prompt = {'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT, 'agenda': AGENDA_PROMPT}[policy]
     if enable_region_probe or grounding_mode != 'off':
         prompt += """
@@ -169,7 +170,18 @@ boundaries. It can scan beyond the 400-cell preview. Confirm the full record spa
 If probing fails, inspect cells directly in Python.
 """
     if grounding_mode != 'off':
-        prompt += """
+        if grounding_mode == 'candidate':
+            prompt += """
+In candidate mode, probe_region returns candidate_bindings. Select one with
+select_binding using only its candidate_id. Do not invent header_path, scope,
+exclude_labels, coordinates, or row offsets. Candidate selection is optional and
+never blocks a Python fallback.
+Use context.values(binding_id), context.read(binding_id), or context.records([...])
+in Python. The records API keeps multiple columns aligned by their original Excel
+row number. Keep filtering, grouping and ranking in Python.
+"""
+        else:
+            prompt += """
 After probing, copy ONE header_path from header_candidates into resolve_binding per metric.
 For comparisons bind all relevant columns together using additional_paths. Keep row filters separate.
 For ambiguous matches narrow the header range. If unresolved, verify the records in openpyxl.
@@ -181,7 +193,7 @@ Use ws.cell() for other coordinates. Check whether any excluded or blank rows ma
 """
         if grounding_mode == 'header':
             prompt += 'Use only leaf names, e.g. header_path=["Revenue"], additional_paths=[["Cost"]].\n'
-        else:
+        elif grounding_mode == 'hierarchical':
             prompt += 'Example: header_path=["Group","3"], additional_paths=[["Group","6"]].\n'
         if enable_execution_verification:
             prompt += ('Check complete numeric aggregates before submitting, e.g. '
@@ -190,9 +202,15 @@ Use ws.cell() for other coordinates. Check whether any excluded or blank rows ma
                        'Skip this check for filtered subsets.\n')
     if enable_execution_verification and workbook:
         prompt += """
-A local trial checks changed coordinates and new Excel errors. On a mismatch you have one
-targeted repair. Correct and resubmit the complete program using only the observed input.
+Execution-consistency findings are soft warnings unless strict_execution_verification
+is enabled. Use context.report_result only for complete, unfiltered, formula-free
+regions with a clear operation.
 """
+    if strict_execution_verification and enable_execution_verification and workbook:
+        prompt += 'Strict execution verification is enabled. A deterministic mismatch may require one targeted repair.\n'
+    if enable_output_audit and workbook:
+        prompt += ('A separate output audit checks the produced workbook. It is independent of ECV and '
+                   'does not require you to change a program for warnings about uncertain boundaries.\n')
     return prompt
 
 
@@ -212,16 +230,18 @@ class SingleAgent:
                                  tool_choice='auto', parallel_tool_calls=False)
         self.enable_region_probe = kwargs.get('enable_region_probe', False)
         self.grounding_mode = kwargs.get('grounding_mode', 'off')
-        if self.grounding_mode not in ('off', 'header', 'hierarchical'):
+        if self.grounding_mode not in ('off', 'header', 'hierarchical', 'candidate'):
             raise ValueError('Unknown grounding_mode')
         self.enable_execution_verification = kwargs.get('enable_execution_verification', False)
+        self.strict_execution_verification = kwargs.get('strict_execution_verification', False)
+        self.enable_output_audit = kwargs.get('enable_output_audit', False)
         self.agent_policy = kwargs.get('agent_policy', 'agenda')
         if self.agent_policy not in ('legacy', 'autonomous', 'agenda'):
             raise ValueError('Unknown agent_policy')
         self.tools = json.loads(json.dumps(TOOLS))
         if self.enable_region_probe or self.grounding_mode != 'off':
             self.tools.append(json.loads(json.dumps(utils.probe_region_tool)))
-        if self.grounding_mode != 'off':
+        if self.grounding_mode in ('header', 'hierarchical'):
             binding_tool = json.loads(json.dumps(utils.resolve_binding_tool))
             if self.grounding_mode == 'header':
                 properties = binding_tool['function']['parameters']['properties']
@@ -234,6 +254,8 @@ class SingleAgent:
             python_tool['description'] += (
                 ' Start with context.values(binding_id) for a bound column. Only returned IDs exist. '
                 'Use openpyxl for additional unbound columns.')
+        if self.grounding_mode == 'candidate':
+            self.tools.append(json.loads(json.dumps(utils.select_binding_tool)))
         if self.agent_policy != 'legacy':
             for tool in self.tools:
                 function = tool['function']
@@ -265,9 +287,9 @@ class SingleAgent:
         attempted = set()
         structure_calls = set()
         structure_failures = 0
-        structure_names = {'probe_region', 'resolve_binding'}
+        structure_names = {'probe_region', 'resolve_binding', 'select_binding'}
         structural_task = bool(STRUCTURE_TASK.search(question or ''))
-        pending = 'probe_region' if 'probe_region' in available_names and structural_task else None
+        pending = None
         required = {name: reason for name, reason in (required_views(question=question)
                     if self.agent_policy == 'legacy' else {}).items()
                     if name in available_names}
@@ -493,23 +515,26 @@ class SingleAgent:
                         event['status'] = 'error' if failed else 'ok'
                         if not failed:
                             successful.add(name)
-                            if name in ('execute_python', 'resolve_binding'):
+                            if name in ('execute_python', 'resolve_binding', 'select_binding'):
                                 structure_failures = 0
                             if name == pending:
                                 pending = None
                             if name == 'probe_region':
                                 attempted.add(name)
                                 probe = json.loads(result['content'])
-                                if (grounding and not bindings and 'resolve_binding' not in attempted
+                                if (grounding and self.grounding_mode != 'candidate' and not bindings
+                                        and 'resolve_binding' not in attempted
                                         and (structural_task or probe.get('requires_binding'))
                                         and probe.get('header_candidates')):
                                     pending = 'resolve_binding'
                                     feedback.append('Copy one header_path. Include other metrics in additional_paths '
                                                     'as separate paths. Apply row filters in Python.')
-                            elif name == 'resolve_binding':
+                            elif name in ('resolve_binding', 'select_binding'):
                                 attempted.add(name)
                                 response_data = json.loads(result['content'])
                                 resolved = response_data.get('bindings') or [response_data]
+                                if name == 'select_binding' and response_data.get('binding'):
+                                    resolved = [response_data['binding']]
                                 ids = [b['binding_id'] for b in resolved]
                                 bindings[:] = [b for b in bindings if b['binding_id'] not in ids]
                                 bindings.extend(resolved)
@@ -666,6 +691,10 @@ def resolve_run_name(args, dataset=None):
         suffix += '_' + features['grounding_mode']
     if features['enable_execution_verification']:
         suffix += '_audit'
+    if features['strict_execution_verification']:
+        suffix += '_strict'
+    if features['enable_output_audit']:
+        suffix += '_output_audit'
     return suffix
 
 
@@ -675,9 +704,13 @@ def add_agent_arguments(parser):
     parser.add_argument('--run_name', help='Exact directory name under src/outs; overrides --suffix and automatic prefixes.')
     parser.add_argument('--agent_policy', choices=['legacy', 'autonomous', 'agenda'], default='agenda')
     parser.add_argument('--enable_region_probe', action='store_true')
-    parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical'], default='off')
+    parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical', 'candidate'], default='off')
     parser.add_argument('--enable_execution_verification', action='store_true',
-                        help='Check declared bindings and audit SpreadsheetBench trial workbooks.')
+                        help='Record binding execution consistency checks.')
+    parser.add_argument('--strict_execution_verification', action='store_true',
+                        help='Turn deterministic execution-consistency mismatches into hard trial failures.')
+    parser.add_argument('--enable_output_audit', action='store_true',
+                        help='Audit final spreadsheet or text artifacts independently of ECV.')
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--max_turns', type=int, default=20)
     parser.add_argument('--max_tokens', type=int, default=4096)
@@ -762,7 +795,8 @@ def record_run(out_dir, args, tasks, dataset='spreadsheet', data_dir=None):
                   execution_policy='Original data directories mounted in Docker; fresh formal kernels; final outputs in spreadsheet/')
     if qa:
         config['execution_policy'] = 'Independent QA conversations on the original and swapped inputs as applicable'
-    elif features['enable_region_probe'] or features['grounding_mode'] != 'off' or features['enable_execution_verification']:
+    elif (features['enable_region_probe'] or features['grounding_mode'] != 'off'
+          or features['enable_execution_verification'] or features['enable_output_audit']):
         config['execution_policy'] = 'Single staged input per kernel, temporary trial outputs, formal outputs in spreadsheet/'
     signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     target = Path(out_dir) / 'config.json'

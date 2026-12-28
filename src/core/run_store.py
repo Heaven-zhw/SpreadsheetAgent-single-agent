@@ -143,6 +143,8 @@ def experiment_metrics(events):
             failures.update(event['failures'])
         elif kind == 'trial_audit':
             anomalies.update(event['warnings'] + event['errors'])
+        elif kind == 'output_audit':
+            anomalies.update(event.get('warnings', []) + event.get('errors', []))
         elif kind == 'binding_access':
             binding_usage[event['stage'] + '_accesses'] += 1
         elif kind == 'binding_result':

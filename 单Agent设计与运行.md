@@ -1,6 +1,6 @@
 # 单 Agent 设计与运行
 
-更新日期：2026-12-17。本文以当前代码为准，项目路径为 `/data5/hanwen/SpreadsheetAgent-single-agent`。如果第一次接触这个项目，先读第1–4节了解流程，再按第5–6节运行，最后通过第7节查看结果。
+更新日期：2026-12-24。本文以当前代码为准，项目路径为 `/data5/hanwen/SpreadsheetAgent-single-agent`。如果第一次接触这个项目，先读第1–4节了解流程，再按第5–6节运行，最后通过第7节查看结果。
 
 ## 1. 这个项目做什么
 
@@ -68,16 +68,19 @@ Linux图片由“区域复制到临时工作簿 → LibreOffice导出PDF → 转
 
 ### 可选的局部探测与表头定位
 
-三个开关默认关闭，可与任一策略组合。结构工具由程序计算，每次工具调用占用一轮会话。
+这些开关默认关闭，可独立组合。结构工具由程序计算，每次工具调用占用一轮会话。
 
 | 配置 | 实际行为 |
 |---|---|
 | 仅 `--enable_region_probe` | `read_excel_region` 可附带局部摘要，另提供 `probe_region`。模型可以直接使用 Python 或提交，绑定工具关闭。 |
 | `--grounding_mode header` | 提供 `probe_region` 和 `resolve_binding`，按单个表头名称定位。 |
 | `--grounding_mode hierarchical` | 提供两个结构工具，支持合并层级路径和标签排除。叠加 Probe 开关可以同时获得局部摘要。 |
-| `--enable_execution_verification` | SpreadsheetBench 启用试运行工作簿审计。搭配定位时，两类任务都可检查绑定访问和声明的数值操作。 |
+| `--grounding_mode candidate` | Probe 返回带 `candidate_id` 的候选绑定，模型通过 `select_binding` 选择候选。候选模式不会强制绑定，无法确定时可以直接使用 Python。 |
+| `--enable_execution_verification` | 对已有 binding/evidence 做通用访问和执行一致性检查。默认是软验证，不隐式开启工作簿审计。 |
+| `--strict_execution_verification` | 将确定性的 ECV warning 升级为试运行硬失败。只在需要严格诊断时开启。 |
+| `--enable_output_audit` | 独立审计最终 Excel 或文本产物。它不依赖 ESBA 或 ECV。 |
 
-首轮仍读原始区域。遇到聚合、比较等任务，选区含合并或重复表头、读取超过 400 格时，系统会在轮次允许时指定一次 `probe_region`。工具按关键词返回候选表头、合并范围和可能的汇总行。默认搜索前 40 行表头、最多 5000 行汇总标签，可用 `range` 调整窗口。开启定位且有相关候选时，系统再指定一次 `resolve_binding`，成功后引导模型在 Python 中计算。
+首轮仍读原始区域。Probe 的自动触发以读表结果中的结构信号为准，保留合并范围、重复表头、合计行等提示，不因问题关键词强制调用 Probe。工具按请求返回候选表头、合并范围和可能的汇总行。默认搜索前 40 行表头、最多 5000 行汇总标签，可用 `range` 调整窗口。header 和 hierarchical 模式沿用 `resolve_binding`，candidate 模式改为可选的 `select_binding`。
 
 查找冲突时返回候选坐标和路径，允许调整参数重试或用 openpyxl 直接核对。相同结构查询只执行一次。累计两次失败后临时隐藏结构工具，优先用 Python 检查，成功后可以继续定位。获得工作簿观察后，最后三轮优先完成 legacy 所需的截图、LaTeX、提交和试运行修复。结构工具的调用次数和访问标记都不作为提交条件。
 
@@ -96,6 +99,14 @@ profit = sum(revenue) - sum(cost)  # 示例假定两列均为数值
 context.report_result(profit, "difference", ["Sales!G3", "Sales!H3"])
 print(profit)
 ```
+
+candidate 模式不要求模型重新拼接表头路径。Probe 返回 `candidate_bindings`，模型只提交候选 ID。
+
+```text
+probe_region → candidate_bindings → select_binding(candidate_id) → binding_id
+```
+
+候选对象包含 `header_range`、`header_path`、`data_range`、原始 Excel 行号、附近标签、样例记录和边界说明。选中的 binding 可以在新内核中通过表头语义重新定位。多列读取使用 `context.records([...])`，返回带 `excel_row` 的记录，避免用独立列表下标配对。候选为空或存在歧义时直接使用 Python。
 
 系统按真实合并关系和连续记录推断范围。默认 `all_records` 检查表头下方最多 10000 行，遇到空行或合计标签时停止。后面仍有数据时查看 `evidence.boundary_note`，核对是否需要合并其他分区。`exclude_labels` 指定跳过并继续的标签。`range` 用于限定表头搜索窗口，`visible_range` 还会用它限制结束行。每个新内核根据当前输入重新定位。可继续使用直接坐标，横向排列可用 `bind_cells(..., axis="row")`。
 
@@ -144,17 +155,17 @@ SpreadsheetBench 开启任一新功能后，探索、每次试运行和各正式
 
 1. 模型根据问题和预览调用局部工具，在同一会话中确认表头、边界和记录，提交独立 Python 程序。
 2. 在新内核对已观察输入试运行，检查 Python 错误和输出 XLSX。普通运行错误仍按原流程修复。
-3. 启用审计时，`audit_trial` 只比较该输入和试运行输出。沿用区域解析器，支持多表、多区域、带逗号表名和整行整列。扫描实际存储的单元格，重叠区域只计一次，统计值或静态样式发生变化的区域内外单元格，记录样例坐标、未触及区域、新 Excel 错误值及被删工作表。
-4. 明确的工作表缺失、意外删表、新错误值，或普通写入仅发生在目标外，会返回具体报告。同一 Agent 在下一轮有一次完整重提机会，必要时可超出 `max_turns` 一轮。重提仍失败则结束该题，不进入正式评分。清空、删除、格式调整等根据指令保守处理。区域无法解析、未变化、目标在已用范围之外、目标内外同时修改等情况仅记录警告。审计不重算公式，不做图像差分，不使用额外模型，无法证明数值语义正确。
+3. 开启 `--enable_output_audit` 时，独立的 Output Audit 检查输出文件是否存在、XLSX 是否合法、目标工作表和区域、明确的区域外写入以及新增 Excel 错误。`--enable_execution_verification` 不会隐式开启这项审计。
+4. Output Audit 只对确定性错误硬失败。明确的错误值、无效 XLSX、缺失输出或确定的错误区域会返回具体报告。工作表名称空格差异、区域无法解析、目标未变化、目标在已用范围之外以及内外同时修改等情况记录 warning。审计不重算公式，不做图像差分，不使用额外模型，无法证明数值语义正确。
 5. 接受提交后先清理旧输出，再用每例独立的新内核执行保存的程序。最后按原评测口径评分，正式用例的结果和分数都不会反馈给模型。
 
-绑定工具记录 `context.values()`、`context.read()` 和 `context.ref()` 请求的范围、记录数和数据摘要。直接使用 openpyxl 或取回后再切片的计算无法完整追踪，缺少访问记录仅提示。启用 ECV 后，每次 Python 执行或试运行单独检查。对同一操作、同一组绑定取本次最后一次声明。完整列的数值重算支持求和、数值计数、平均值、最值和两列总和之间的差、比值、百分比。包含公式或错误值的列记录为未验证。探索阶段反馈给原 Agent，试运行明确错误可修复一次，正式执行只记录日志。无需扰动或额外验证模型。
+绑定工具记录 `context.values()`、`context.read()`、`context.records()` 和 `context.ref()` 请求的范围、记录数、候选 ID、binding ID、Excel 行号及多列对齐情况。直接使用 openpyxl 或取回后再切片的计算无法完整追踪，缺少访问记录仅提示。启用 ECV 后，每次 Python 执行或试运行单独检查。没有 binding/evidence 时返回 `not_applicable`。对同一操作、同一组绑定取本次最后一次声明。只有完整连续、无过滤、无公式且操作明确的区域才重算求和、计数、平均值、最值、差、比值和百分比。分组、过滤、排名、复杂比较或复杂多列对齐返回 `unverified` 或 warning。默认 ECV 是软验证，binding 未使用、范围变化和 result mismatch 不触发 TrialMismatch。需要硬性检查时显式开启 `--strict_execution_verification`。
 
 原始912每题固定三个用例；Verified每题一个用例。Soft是用例通过率，Hard是全部用例通过。缺失输出和失败用例保留在分母。
 
 **RealHiT：** Fact Checking和Numerical Reasoning将最终答案与参考答案计算EM/F1等指标。Structure Comprehending分别求解原表和 `_swap` 表，比较两次回答的一致性。**结构一致性不等于标准答案准确率。**
 
-RealHiT 开启语义定位后也会记录绑定访问。`context.read()` 和 `context.ref()` 会报告实际范围与记录数。搭配 `--enable_execution_verification` 时，数值任务可以调用 `context.report_result(value, operation, binding_ids)`，程序对求和、计数、平均值、最值、差值、比值和百分比重新计算。访问范围或已声明操作的结果不一致时，反馈会返回给同一 Agent。未使用 `context.report_result()` 的非数值答案不会被强行套用数值校验。
+RealHiT 开启语义定位后也会记录绑定访问。`context.read()`、`context.records()` 和 `context.ref()` 会报告实际范围、记录数和 Excel 行号。搭配 `--enable_execution_verification` 时，数值任务可以调用 `context.report_result(value, operation, binding_ids)`，程序对符合条件的完整区域重算。访问范围或已声明操作的结果不一致时默认只记录 warning。`--enable_output_audit` 可独立检查文本答案是否非空、格式可解析和数字是否可解析，不依赖 QuestionType，也不强行解析复杂自然语言答案。
 
 `realhit_score.json` 先列 `Overall`，再列上述三类；每组均包含 F1、EM、ROUGE-L、SacreBLEU 和 FormatValid，数值为百分制。Overall按全部已记录题目求平均，失败题保留在分母并计0，不是三个类别分数的简单平均。ROUGE-L和SacreBLEU也沿用基线的逐题分数平均方式。
 
@@ -306,16 +317,43 @@ python -u spreadsheet.py "${COMMON_ARGS[@]}" \
 在项目根目录使用以下命令预览脚本中 DATASETS 所选的配置。去掉 `--dry-run` 才会启动推理。脚本默认策略为 legacy，可在命令前指定 `AGENT_POLICY=autonomous` 或 `AGENT_POLICY=agenda`。比较时固定模型、策略、任务集、轮数和评分模式。
 
 ```bash
+# Baseline：Probe、定位、ECV 和 Output Audit 全部关闭
 bash run_single_agent.sh --dry-run
+
+# A：增强区域感知
 ENABLE_REGION_PROBE=1 bash run_single_agent.sh --dry-run
+
+# B：普通表头定位
 GROUNDING_MODE=header bash run_single_agent.sh --dry-run
+
+# C：多级表头定位
 GROUNDING_MODE=hierarchical bash run_single_agent.sh --dry-run
+
+# Candidate：候选绑定定位，不要求模型手写 header_path
+GROUNDING_MODE=candidate bash run_single_agent.sh --dry-run
+
+# D：执行一致性验证。默认是软验证
 ENABLE_EXECUTION_VERIFICATION=1 bash run_single_agent.sh --dry-run
+
+# E：区域感知 + 多级定位
 ENABLE_REGION_PROBE=1 GROUNDING_MODE=hierarchical bash run_single_agent.sh --dry-run
+
+# Full：区域感知 + 多级定位 + 执行一致性验证
 ENABLE_REGION_PROBE=1 GROUNDING_MODE=hierarchical ENABLE_EXECUTION_VERIFICATION=1 bash run_single_agent.sh --dry-run
+
+# Output：独立工作簿/文本产物审计，不依赖 ECV
+ENABLE_OUTPUT_AUDIT=1 bash run_single_agent.sh --dry-run
+
+# Full + Output：完整方法并启用独立产物审计
+ENABLE_REGION_PROBE=1 GROUNDING_MODE=hierarchical ENABLE_EXECUTION_VERIFICATION=1 \
+ENABLE_OUTPUT_AUDIT=1 bash run_single_agent.sh --dry-run
+
+# Strict：仅在需要硬性 ECV 检查时使用
+ENABLE_EXECUTION_VERIFICATION=1 STRICT_EXECUTION_VERIFICATION=1 \
+bash run_single_agent.sh --dry-run
 ```
 
-脚本自动把已开启的 `probe`、`header` 或 `hierarchical`、`audit` 写入目录标签。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。RealHiT 仅在开启定位时支持绑定验证，沿用原答案格式。
+去掉 `--dry-run` 才会真正启动实验。脚本自动把已开启的 `probe`、`header`、`hierarchical`、`candidate`、`audit`、`strict_ecv` 或 `output_audit` 写入目录标签。每条命令都是独立实验，比较时固定模型、策略、任务集、轮数和评分模式。`GROUNDING_MODE=off` 的行为保持基线，`ENABLE_REGION_PROBE=1` 仍只提供 Probe 能力，不会自动开启定位或 ECV。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。
 
 ```bash
 python -u spreadsheet.py "${COMMON_ARGS[@]}" --dataset verified --task_ids 105-24 \
@@ -391,7 +429,7 @@ completed表示求解/执行流程完成，不代表答对；正确性看具体�
 | `tokens`、`tokens_by_action` | 服务返回的输入、输出和总 Token，按请求轮次归属。多工具同轮计入 multiple，无工具计入 no_tool，缺少 usage 的轮次计入 missing_usage |
 | `bind_cells`、`binding_failures` | 探索、试运行和各正式用例分别统计调用、成功、冲突，按原因汇总失败。依据内核返回的输出标记统计，超时或重定向标准输出可能漏记 |
 | `binding_usage` | `resolved` 统计成功注册的列次，`failed_lookups` 和 `fallbacks` 记录失败与回退提示，`exploration_accesses`、`trial_accesses` 等按阶段统计访问，`reports_*` 统计重算状态。每轮事件中的 `tool_choice` 记录请求指定的工具 |
-| `audit_anomalies` | 汇总警告和错误类型，详情见 trial_audit 事件 |
+| `audit_anomalies` | 汇总 ECV、Output Audit 和其他警告/错误类型，详情见相应审计事件 |
 | `repair_attempts`、`repair_results` | 审计触发次数及重提是否通过试运行，正式得分另计 |
 
 ### 保存的日志会截断，模型实际输入不因此改变
@@ -426,6 +464,7 @@ completed表示求解/执行流程完成，不代表答对；正确性看具体�
 | [src/core/sheet_ground.py](src/core/sheet_ground.py) | 行列定位、辅助函数源码注入及调用统计 |
 | [src/core/trial_audit.py](src/core/trial_audit.py) | 试运行变化检查和异常分类 |
 | [src/core/ecv.py](src/core/ecv.py) | 解析绑定访问与计算结果，生成一致性检查反馈 |
+| [src/core/output_audit.py](src/core/output_audit.py) | 独立的 Excel/Text 最终产物审计 |
 | [src/core/utils.py](src/core/utils.py) | 模型HTTP请求、上下文预算、原值/Python/图像/LaTeX工具 |
 | [src/core/solver/realhit.py](src/core/solver/realhit.py) | 问答提示、答案解析、原表/swap会话及QA评分 |
 | [src/core/datasets.py](src/core/datasets.py) | 912/400元数据和用例路径适配，不创建数据副本 |

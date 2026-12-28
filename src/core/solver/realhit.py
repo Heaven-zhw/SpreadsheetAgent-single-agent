@@ -16,6 +16,7 @@ from .realhit_prompts import *
 import re
 import ast
 from .metrics.qa_metrics import QAMetric
+from ..output_audit import audit_output
 
 def get_answer_format(query):
     answer_format = ""
@@ -223,6 +224,14 @@ class RealHiTSolver:
         # as "No". A missing label must not turn a valid answer into an API failure.
         if not get_final_answer(content).strip():
             raise RuntimeError('Empty final answer submission')
+        if self.agent.enable_output_audit:
+            artifact = audit_output(answer=content, bindings=bindings)
+            audit_event = dict(artifact)
+            audit_event['artifact_kind'] = audit_event.get('kind')
+            audit_event['kind'] = 'output_audit'
+            events.append(audit_event)
+            if artifact['errors']:
+                raise RuntimeError('Text output audit failed: ' + json.dumps(artifact, ensure_ascii=False))
         trace['solution'] = content
         return content
 

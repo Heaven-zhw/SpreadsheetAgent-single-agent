@@ -26,3 +26,14 @@
 4、完整方法在 RealHiT 仅有 23 题调用 context.report_result()。重算规则也可能误判，例如第 2526 题要求计算平均值之差，验证器却按两列总和之差检查。
 5、SpreadsheetBench 单开 Audit 通过 90 题，比基线多 2 题，但触发的 4 次修复均未通过。完整方法触发 8 次修复，仅 1 次成功。审计仍会因工作表名末尾的空格误报缺表，也会将原有公式缓存中的错误值误判为新增错误。
 6、下一步重点解决多列数据如何正确对齐、哪些记录属于目标分组、统计范围是否完整，让 ESBA 和 ECV 使用同一份满足任务语义的记录集合。
+
+
+20261224v3
+进行新的修改
+1、修改probe工具的触发方式。原先有两种触发方式：一是问题中出现 sum、count、compare、average、排名 等关键词时，提前安排 Probe；二是read_excel_region实际发现合并区域、重复表头、合计行或样式差异时，安排 Probe。观察得到，关键词触发会让简单任务额外调用 Probe，甚至引起错误。修改后，删除触发关键词，将初始关键词触发改为 pending = None，保留read_excel_region、probe_region 及 Probe 提示。
+2、增加 candidate 定位模式。Probe 可以返回多个候选表头，模型只需要选择 candidate_id，不需要自己拼接 header_path、范围和排除标签。选中的候选仍会注册为 binding_id，Python 可以通过 context.values()、context.read() 或 context.records() 读取。多列数据通过原始 Excel 行号对齐，候选不明确时可以直接回退到 Python。
+3、调整 ECV。ECV 只检查绑定数据是否被正确访问，以及声明的简单计算是否一致。没有绑定时返回 not_applicable，过滤、分组、排名和复杂比较只记录 warning 或 unverified。默认 ECV 是软检查，不会因为 mismatch 强迫模型重写程序，需要时才开启 strict_execution_verification。
+4、增加独立的 Output Audit。它单独由 ENABLE_OUTPUT_AUDIT 控制，不再由 ECV 间接触发。Excel 产物检查文件、工作表、目标区域、区域外写入和新增错误，文本产物检查答案是否为空以及格式和数字是否可解析。只有确定的错误才硬失败，边界不确定等情况只记录 warning。
+5、分开两个开关。ENABLE_EXECUTION_VERIFICATION 只控制 ECV，ENABLE_OUTPUT_AUDIT 只控制 Output Audit。两个开关可以分别打开或同时打开，RealHiT 和 SpreadsheetBench 不再偷偷改变 ECV 的开关含义，实验目录标签也会准确反映实际打开的功能。
+6、修正 Output Audit的事件记录错误和Output Audit误拦截。未填写 answer_sheet 或包含多个表名时，按现有评分器的区域解析规则定位。无法确定区域、原有公式缓存错误被写成相同错误值、整行移动带来的已有错误都只记警告。
+
