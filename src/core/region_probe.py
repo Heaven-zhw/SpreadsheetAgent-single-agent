@@ -278,8 +278,8 @@ def candidate_bindings(path, sheet_name, query='', requested_range=None):
             coordinate = item.get('coordinate')
             try:
                 cell = sheet[coordinate]
-                binding = resolve_binding_from_sheet(sheet, item['header_path'], 'all_records',
-                                                     requested_range, [])
+                binding = resolve_binding_from_header_cell(sheet, cell.coordinate,
+                                                           'all_records', requested_range)
                 rows = [int(coord.lstrip('ABCDEFGHIJKLMNOPQRSTUVWXYZ'))
                         for coord in binding.get('coordinates', [])]
                 samples = []
@@ -296,8 +296,11 @@ def candidate_bindings(path, sheet_name, query='', requested_range=None):
                     requested_range=requested_range or sheet.calculate_dimension(),
                     header_cell=binding.get('header_cell', cell.coordinate),
                     header_path=binding.get('header_path', item.get('header_path', [])),
+                    coordinates=binding.get('coordinates', []),
                     data_range=binding.get('data_range'),
                     record_count=len(rows),
+                    first_row=rows[0] if rows else None,
+                    last_row=rows[-1] if rows else None,
                     excel_rows=rows,
                     row_numbers=rows,
                     nearby_labels=labels,
@@ -317,9 +320,70 @@ def candidate_bindings(path, sheet_name, query='', requested_range=None):
                     requested_range=requested_range or sheet.calculate_dimension(),
                     header_cell=coordinate, header_path=item.get('header_path', []),
                     data_range=None, record_count=0, excel_rows=[], row_numbers=[],
+                    first_row=None, last_row=None,
                     nearby_labels=item.get('header_path', []), sample_records=[],
                     boundary_note=f'Candidate requires manual inspection: {error}',
                     evidence={'candidate_error': str(error)}, score=item.get('score', 0)))
         return output
     finally:
         book.close()
+
+
+def resolve_binding_from_header_cell(sheet, header_cell, scope='all_records', requested_range=None):
+    """Resolve a candidate by its exact leaf header coordinate.
+
+    Candidate mode deliberately avoids semantic header-path matching. The
+    coordinate was selected during probing and is the source of truth.
+    """
+    if scope not in ('all_records', 'visible_range'):
+        raise ValueError("scope must be 'all_records' or 'visible_range'")
+    bounds = _bounds(sheet, requested_range)
+    try:
+        header = sheet[header_cell]
+    except (KeyError, ValueError, TypeError) as error:
+        raise ValueError(f'Unknown candidate header cell {header_cell!r}') from error
+    if header.coordinate != str(header_cell).upper():
+        raise ValueError(f'Unknown candidate header cell {header_cell!r}')
+    if not (bounds[0] <= header.column <= bounds[2] and bounds[1] <= header.row <= bounds[3]):
+        raise ValueError(f'Candidate header cell {header.coordinate} is outside the requested range')
+    start = header.row + 1
+    for area in sheet.merged_cells.ranges:
+        if (area.min_row, area.min_col) == (header.row, header.column):
+            if area.max_col > header.column:
+                raise ValueError(f'{area} spans multiple columns')
+            start = area.max_row + 1
+            break
+    end = bounds[3] if scope == 'visible_range' else sheet.max_row
+    scan_end = min(end, start + _MAX_BIND_ROWS - 1)
+    rows = defaultdict(list)
+    for (row, col), cell in sheet._cells.items():
+        if start <= row <= scan_end and cell.value not in (None, ''):
+            rows[row].append(cell.value)
+    summary_rows, cells = [], []
+    for row in range(start, scan_end + 1):
+        values = rows.get(row, ())
+        if not values:
+            if cells:
+                break
+            continue
+        if (not cells and len(values) == 1 and isinstance(values[0], str)
+                and len(rows.get(row + 1, ())) > 1 and row > start):
+            continue
+        if any(isinstance(v, str) and _SUMMARY_RE.fullmatch(v.strip()) for v in values):
+            summary_rows.append(row)
+            break
+        cells.append(sheet.cell(row, header.column))
+    if scan_end < end and not summary_rows:
+        raise ValueError('Data boundary uncertain. Inspect the remaining records in Python.')
+    while cells and cells[-1].value in (None, ''):
+        cells.pop()
+    if not cells:
+        raise ValueError(f'No data records found below {header.coordinate}')
+    evidence = dict(used_range=sheet.calculate_dimension())
+    if summary_rows:
+        evidence['boundary_note'] = f'Block ends at row {summary_rows[0] - 1} before a summary row.'
+    return dict(binding_id=f'{sheet.title}!{header.coordinate}', sheet=sheet.title,
+                header_cell=header.coordinate, data_range=f'{cells[0].coordinate}:{cells[-1].coordinate}',
+                coordinates=[cell.coordinate for cell in cells], record_count=len(cells),
+                excel_rows=[cell.row for cell in cells], excluded_rows=summary_rows[:20],
+                scope=scope, requested_range=requested_range, exclude_labels=[], evidence=evidence)

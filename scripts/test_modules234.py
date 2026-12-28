@@ -32,11 +32,13 @@ class Module234Tests(unittest.TestCase):
                 sheet.cell(row, col).value = value
         book.save(self.path)
         self.mounts = {self.tmp.name: '/mnt/data/input'}
+        self.registry = {}
 
     def _candidate(self, query='First'):
         result = utils.probe_region(dict(question='find', path='/mnt/data/input/input.xlsx',
                                          sheet_name='Sheet', query=query),
-                                    mount_dir=self.mounts, grounding_mode='candidate')
+                                    mount_dir=self.mounts, grounding_mode='candidate',
+                                    candidate_registry=self.registry)
         payload = json.loads(result['content'])
         return payload, next(item for item in payload['candidate_bindings']
                              if item['header_cell'] == ('B1' if query == 'First' else 'C1'))
@@ -44,8 +46,12 @@ class Module234Tests(unittest.TestCase):
     def _select(self, candidate):
         result = utils.select_binding(dict(question='select', path='/mnt/data/input/input.xlsx',
                                            sheet_name='Sheet', candidate_id=candidate['candidate_id']),
-                                      mount_dir=self.mounts, grounding_mode='candidate')
-        binding = json.loads(result['content'])['binding']
+                                      mount_dir=self.mounts, grounding_mode='candidate',
+                                      candidate_registry=self.registry)
+        payload = json.loads(result['content'])
+        binding = dict(self.registry[payload['candidate_ids'][0]])
+        binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
+        binding['candidate_mode'] = True
         binding['path'] = str(self.path)
         return binding
 
@@ -66,12 +72,9 @@ class Module234Tests(unittest.TestCase):
         self.assertIn("'Sheet!B1': 1", output)
         self.assertIn("'Sheet!C1': 10", output)
 
-    def test_candidate_binding_relocates_in_a_fresh_kernel(self):
+    def test_candidate_binding_reads_exact_coordinates_in_a_fresh_kernel(self):
         _, candidate = self._candidate()
         binding = self._select(candidate)
-        book = load_workbook(self.path)
-        book.active.insert_cols(1)
-        book.save(self.path)
         code = inject_grounding("print(context.values('Sheet!B1'))", 'candidate', [binding])
         with redirect_stdout(io.StringIO()) as stream:
             exec(code, {})
@@ -81,7 +84,8 @@ class Module234Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             utils.select_binding(dict(question='select', path='/mnt/data/input/input.xlsx',
                                       sheet_name='Sheet', candidate_id='missing'),
-                                 mount_dir=self.mounts, grounding_mode='candidate')
+                                 mount_dir=self.mounts, grounding_mode='candidate',
+                                 candidate_registry=self.registry)
 
     def test_ecv_without_binding_is_not_applicable_and_mismatch_is_soft_warning(self):
         self.assertEqual(binding_access_report([], [], 'trial')['status'], 'not_applicable')

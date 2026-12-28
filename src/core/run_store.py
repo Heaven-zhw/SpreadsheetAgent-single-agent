@@ -243,7 +243,7 @@ def save_json(data, path):
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
                                          suffix='.tmp', delete=False) as stream:
             temporary = stream.name
-            json.dump(data, stream, ensure_ascii=False, indent=2)
+            json.dump(data, stream, ensure_ascii=False, indent=2, default=str)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -257,7 +257,7 @@ def append_result(result, out_dir, dataset, save_images=True):
     result = compact_record(result, out_dir, save_images)
     path = Path(out_dir) / f'{dataset}.jsonl'
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(result, ensure_ascii=False) + '\n').encode()
+    encoded = (json.dumps(result, ensure_ascii=False, default=str) + '\n').encode()
     with path.open('ab') as stream:
         stream.write(encoded)
         stream.flush()
@@ -274,7 +274,8 @@ def save_results(results, out_dir, dataset, save_images=True):
                                          suffix='.tmp', delete=False) as stream:
             temporary = stream.name
             for result in results:
-                stream.write(json.dumps(compact_record(result, out_dir, save_images), ensure_ascii=False) + '\n')
+                stream.write(json.dumps(compact_record(result, out_dir, save_images),
+                                      ensure_ascii=False, default=str) + '\n')
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)

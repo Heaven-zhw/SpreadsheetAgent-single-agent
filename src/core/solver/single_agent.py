@@ -282,6 +282,7 @@ class SingleAgent:
         available_names = {tool['function']['name'] for tool in self.tools}
         grounding = self.grounding_mode != 'off'
         bindings = binding_state if grounding and binding_state is not None else []
+        candidate_registry = {}
         verify_bindings = grounding and options['enable_execution_verification']
         # Schedule each step once, separately from the mandatory legacy views.
         attempted = set()
@@ -501,7 +502,8 @@ class SingleAgent:
                                                  excel2image_url=self.excel2image_url,
                                                  enable_region_probe=self.enable_region_probe,
                                                  grounding_mode=self.grounding_mode, events=events,
-                                                 bindings=bindings)
+                                                 bindings=bindings,
+                                                 candidate_registry=candidate_registry)
                         raw_output = result.pop('raw_output', None)
                         image = result.pop('image_message', None)
                         if image:
@@ -522,6 +524,32 @@ class SingleAgent:
                             if name == 'probe_region':
                                 attempted.add(name)
                                 probe = json.loads(result['content'])
+                                if self.grounding_mode == 'candidate':
+                                    compact = probe.get('candidate_bindings') or []
+                                    usable = [item for item in compact
+                                              if item.get('data_range') and item.get('record_count', 0)]
+                                    if len(usable) == 1:
+                                        selected = candidate_registry.get(usable[0]['candidate_id'])
+                                        if selected:
+                                            binding = dict(selected)
+                                            binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
+                                            binding['scope'] = 'all_records'
+                                            binding['requested_range'] = None
+                                            binding['exclude_labels'] = []
+                                            binding['python'] = f"values = context.values({binding['binding_id']!r})"
+                                            bindings[:] = [b for b in bindings
+                                                           if b['binding_id'] != binding['binding_id']]
+                                            bindings.append(binding)
+                                            event['binding_ids'] = [binding['binding_id']]
+                                            event['candidate_auto_selected'] = binding['candidate_id']
+                                            feedback.append('One candidate was registered automatically. Use its binding_id in Python.')
+                                    elif len(usable) > 1:
+                                        pending = 'select_binding'
+                                        feedback.append('Select one or more candidate_ids from candidate_bindings. '
+                                                         'Do not run another probe for this region.')
+                                    else:
+                                        event['candidate_unavailable'] = True
+                                        feedback.append('candidate_unavailable. Continue with ordinary Python inspection.')
                                 if (grounding and self.grounding_mode != 'candidate' and not bindings
                                         and 'resolve_binding' not in attempted
                                         and (structural_task or probe.get('requires_binding'))
@@ -532,9 +560,23 @@ class SingleAgent:
                             elif name in ('resolve_binding', 'select_binding'):
                                 attempted.add(name)
                                 response_data = json.loads(result['content'])
-                                resolved = response_data.get('bindings') or [response_data]
-                                if name == 'select_binding' and response_data.get('binding'):
-                                    resolved = [response_data['binding']]
+                                if name == 'select_binding':
+                                    resolved = []
+                                    for candidate_id in response_data.get('candidate_ids', []):
+                                        if candidate_id not in candidate_registry:
+                                            continue
+                                        binding = dict(candidate_registry[candidate_id])
+                                        binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
+                                        binding['scope'] = 'all_records'
+                                        binding['requested_range'] = None
+                                        binding['exclude_labels'] = []
+                                        binding['candidate_mode'] = True
+                                        binding['python'] = f"values = context.values({binding['binding_id']!r})"
+                                        resolved.append(binding)
+                                    if not resolved:
+                                        raise ValueError('candidate_id_invalid: selection returned no registered candidates')
+                                else:
+                                    resolved = response_data.get('bindings') or [response_data]
                                 ids = [b['binding_id'] for b in resolved]
                                 bindings[:] = [b for b in bindings if b['binding_id'] not in ids]
                                 bindings.extend(resolved)

@@ -134,6 +134,8 @@ class _BindingContext:
         book = _binding_load_workbook(binding['path'], data_only=False)
         try:
             sheet = book[binding['sheet']]
+            if binding.get('candidate_mode') and binding.get('coordinates'):
+                return [sheet[coordinate] for coordinate in binding['coordinates']]
             resolved = resolve_binding_from_sheet(
                 sheet, binding['header_path'], binding['scope'], binding['requested_range'],
                 binding['exclude_labels'])

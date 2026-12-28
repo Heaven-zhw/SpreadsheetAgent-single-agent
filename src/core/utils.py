@@ -381,8 +381,10 @@ select_binding_tool = {
             'question': {'type': 'string', 'description': 'Task-related binding selection question.'},
             'path': {'type': 'string', 'description': 'Mounted workbook path.'},
             'sheet_name': {'type': 'string', 'description': 'Exact worksheet name.'},
-            'candidate_id': {'type': 'string', 'description': 'One candidate_id returned by probe_region.'}},
-            'required': ['question', 'path', 'sheet_name', 'candidate_id'],
+            'candidate_id': {'type': 'string', 'description': 'One candidate_id returned by probe_region.'},
+            'candidate_ids': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 7,
+                              'description': 'One or more candidate IDs returned by probe_region.'}},
+            'required': ['question', 'path', 'sheet_name'],
             'additionalProperties': False}}}
 
 
@@ -395,8 +397,17 @@ def probe_region(arguments, **kwargs):
         from .region_probe import candidate_bindings
         candidate_list = candidate_bindings(
             path, arguments['sheet_name'], arguments.get('query', ''), arguments.get('range'))
-        result['candidate_bindings'] = candidate_list
-        result['binding_candidates'] = candidate_list
+        registry = kwargs.get('candidate_registry')
+        compact = []
+        for candidate in candidate_list:
+            candidate = dict(candidate, path=arguments['path'], candidate_mode=True)
+            if isinstance(registry, dict):
+                registry[candidate['candidate_id']] = candidate
+            compact.append({key: candidate.get(key) for key in
+                            ('candidate_id', 'sheet', 'header_cell', 'header_path', 'data_range',
+                             'record_count', 'first_row', 'last_row', 'score')})
+        result['candidate_bindings'] = compact
+        result.pop('header_candidates', None)
     if kwargs.get('grounding_mode', 'off') != 'off':
         result['requires_binding'] = bool(result['merged_ranges'] or result['repeated_headers']
                                           or result['summary_rows'])
@@ -440,43 +451,31 @@ def resolve_binding(arguments, **kwargs):
 
 def select_binding(arguments, **kwargs):
     """Resolve a candidate by ID without allowing the model to invent coordinates."""
-    from .region_probe import candidate_bindings
     arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
     if kwargs.get('grounding_mode') != 'candidate':
         raise ValueError('select_binding is available only in candidate grounding mode.')
-    path = resolve_tool_path(arguments['path'], kwargs['mount_dir'])
-    candidates = candidate_bindings(path, arguments['sheet_name'], '', None)
-    if not any(item.get('candidate_id') == arguments['candidate_id'] for item in candidates):
-        from openpyxl import load_workbook
-        candidate_text = str(arguments['candidate_id'])
-        coordinate = candidate_text[len('candidate_'):] if candidate_text.startswith('candidate_') else ''
-        if not coordinate:
-            raise ValueError('Unknown or ambiguous candidate_id. Run probe_region again and select one returned ID.')
-        book = load_workbook(path, data_only=False)
-        try:
-            sheet = book[arguments['sheet_name']]
-            value = sheet[coordinate].value
-        finally:
-            book.close()
-        candidates = candidate_bindings(path, arguments['sheet_name'], str(value or ''), None)
-    wanted = [item for item in candidates if item.get('candidate_id') == arguments['candidate_id']]
-    if len(wanted) != 1:
-        raise ValueError('Unknown or ambiguous candidate_id. Run probe_region again and select one returned ID.')
-    candidate = wanted[0]
-    if not candidate.get('data_range'):
-        raise ValueError(candidate.get('boundary_note') or 'Candidate has no usable continuous data range.')
-    binding = dict(candidate)
-    binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
-    binding['path'] = arguments['path']
-    binding['scope'] = 'all_records'
-    # Candidate metadata keeps the observed window, while the registered
-    # binding re-resolves against the complete fresh workbook so inserted rows
-    # or columns do not invalidate the semantic declaration.
-    binding['requested_range'] = None
-    binding['exclude_labels'] = []
-    binding['python'] = f"values = context.values({binding['binding_id']!r})"
-    payload = dict(binding, question=arguments['question'][:240])
-    payload['binding'] = dict(binding)
+    ids = arguments.get('candidate_ids') or ([] if not arguments.get('candidate_id')
+                                             else [arguments['candidate_id']])
+    if not isinstance(ids, list) or not ids or len(ids) > 7:
+        raise ValueError('Provide one to seven candidate_ids returned by probe_region.')
+    registry = kwargs.get('candidate_registry') or {}
+    selected = []
+    for candidate_id in ids:
+        candidate = registry.get(candidate_id)
+        if not candidate:
+            raise ValueError(f'candidate_id_invalid: {candidate_id}')
+        if not candidate.get('data_range') or not candidate.get('coordinates'):
+            raise ValueError(f'candidate_unavailable: {candidate_id}')
+        binding = dict(candidate)
+        binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
+        binding['scope'] = 'all_records'
+        binding['requested_range'] = None
+        binding['exclude_labels'] = []
+        binding['python'] = f"values = context.values({binding['binding_id']!r})"
+        selected.append(binding)
+    payload = dict(question=arguments['question'][:240],
+                   candidate_ids=[item['candidate_id'] for item in selected],
+                   binding_ids=[item['binding_id'] for item in selected])
     return dict(role='tool', content=json.dumps(payload, ensure_ascii=False, default=str))
 
 
@@ -562,7 +561,7 @@ def read_excel_region(arguments, **kwargs):
                     seen.add(label)
             if repeated:
                 result['repeated_headers'] = repeated[:6]
-        if kwargs.get('enable_region_probe') and area:
+        if (kwargs.get('enable_region_probe') or kwargs.get('grounding_mode', 'off') != 'off') and area:
             from .region_probe import region_probe
             hints = region_probe(sheet, (left, top, right, bottom), merge_anchors)
             if hints:
