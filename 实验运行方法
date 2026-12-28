@@ -24,14 +24,7 @@ GROUNDING_MODE=hierarchical \
 bash run_single_agent.sh
 
 
-# ENABLE_REGION_PROBE与GROUNDING_MODE不独立，当GROUNDING_MODE不是off的时候，ENABLE_REGION_PROBE默认为1
--------------
-# Candidate：候选绑定定位
-GROUNDING_MODE=candidate \
-bash run_single_agent.sh
-
-# D：执行一致性验证，默认软验证（ENABLE_EXECUTION_VERIFICATION=1单独开没有意义）
-GROUNDING_MODE=candidate \
+# D：执行一致性验证，默认软验证
 ENABLE_EXECUTION_VERIFICATION=1 \
 bash run_single_agent.sh
 

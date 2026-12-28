@@ -371,43 +371,11 @@ resolve_binding_tool = {
             'additionalProperties': False}}}
 
 
-select_binding_tool = {
-    'type': 'function', 'function': {
-        'name': 'select_binding',
-        'description': 'Select one candidate binding returned by probe_region. Pass only its candidate_id. '
-                       'The selected declaration is registered as a binding_id and preserves Excel row numbers '
-                       'and aligned records. If candidates are empty or ambiguous, use Python instead.',
-        'parameters': {'type': 'object', 'properties': {
-            'question': {'type': 'string', 'description': 'Task-related binding selection question.'},
-            'path': {'type': 'string', 'description': 'Mounted workbook path.'},
-            'sheet_name': {'type': 'string', 'description': 'Exact worksheet name.'},
-            'candidate_id': {'type': 'string', 'description': 'One candidate_id returned by probe_region.'},
-            'candidate_ids': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 7,
-                              'description': 'One or more candidate IDs returned by probe_region.'}},
-            'required': ['question', 'path', 'sheet_name'],
-            'additionalProperties': False}}}
-
-
 def probe_region(arguments, **kwargs):
     from .region_probe import probe_workbook
     arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
     path = resolve_tool_path(arguments['path'], kwargs['mount_dir'])
     result = probe_workbook(path, arguments['sheet_name'], arguments.get('query', ''), arguments.get('range'))
-    if kwargs.get('grounding_mode', 'off') == 'candidate':
-        from .region_probe import candidate_bindings
-        candidate_list = candidate_bindings(
-            path, arguments['sheet_name'], arguments.get('query', ''), arguments.get('range'))
-        registry = kwargs.get('candidate_registry')
-        compact = []
-        for candidate in candidate_list:
-            candidate = dict(candidate, path=arguments['path'], candidate_mode=True)
-            if isinstance(registry, dict):
-                registry[candidate['candidate_id']] = candidate
-            compact.append({key: candidate.get(key) for key in
-                            ('candidate_id', 'sheet', 'header_cell', 'header_path', 'data_range',
-                             'record_count', 'first_row', 'last_row', 'score')})
-        result['candidate_bindings'] = compact
-        result.pop('header_candidates', None)
     if kwargs.get('grounding_mode', 'off') != 'off':
         result['requires_binding'] = bool(result['merged_ranges'] or result['repeated_headers']
                                           or result['summary_rows'])
@@ -447,36 +415,6 @@ def resolve_binding(arguments, **kwargs):
     result = results[0] if not extra else dict(bindings=results)
     result['question'] = arguments['question'][:240]
     return dict(role='tool', content=json.dumps(result, ensure_ascii=False, default=str))
-
-
-def select_binding(arguments, **kwargs):
-    """Resolve a candidate by ID without allowing the model to invent coordinates."""
-    arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
-    if kwargs.get('grounding_mode') != 'candidate':
-        raise ValueError('select_binding is available only in candidate grounding mode.')
-    ids = arguments.get('candidate_ids') or ([] if not arguments.get('candidate_id')
-                                             else [arguments['candidate_id']])
-    if not isinstance(ids, list) or not ids or len(ids) > 7:
-        raise ValueError('Provide one to seven candidate_ids returned by probe_region.')
-    registry = kwargs.get('candidate_registry') or {}
-    selected = []
-    for candidate_id in ids:
-        candidate = registry.get(candidate_id)
-        if not candidate:
-            raise ValueError(f'candidate_id_invalid: {candidate_id}')
-        if not candidate.get('data_range') or not candidate.get('coordinates'):
-            raise ValueError(f'candidate_unavailable: {candidate_id}')
-        binding = dict(candidate)
-        binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
-        binding['scope'] = 'all_records'
-        binding['requested_range'] = None
-        binding['exclude_labels'] = []
-        binding['python'] = f"values = context.values({binding['binding_id']!r})"
-        selected.append(binding)
-    payload = dict(question=arguments['question'][:240],
-                   candidate_ids=[item['candidate_id'] for item in selected],
-                   binding_ids=[item['binding_id'] for item in selected])
-    return dict(role='tool', content=json.dumps(payload, ensure_ascii=False, default=str))
 
 
 def read_excel_region(arguments, **kwargs):

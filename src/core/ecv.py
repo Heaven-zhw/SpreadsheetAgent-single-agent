@@ -66,8 +66,6 @@ def binding_access_report(events, bindings, stage):
             warnings.append('binding_record_count_changed')
         if event.get('data_range') and event.get('data_range') != binding.get('data_range'):
             warnings.append('binding_range_changed')
-        if event.get('candidate_id') != binding.get('candidate_id'):
-            warnings.append('candidate_id_changed')
         if event.get('excel_rows') and binding.get('excel_rows'):
             if event['excel_rows'] != binding['excel_rows']:
                 warnings.append('excel_rows_changed')
@@ -110,7 +108,6 @@ def binding_result_report(events, bindings, stage):
         if result.get('status') == 'mismatch':
             warnings.append(dict(type='binding_result_mismatch', operation=result.get('operation'),
                                  binding_ids=result.get('binding_ids', []),
-                                 candidate_ids=result.get('candidate_ids', []),
                                  claimed=result.get('claimed'), expected=result.get('expected')))
         if result.get('status') == 'unverified':
             warnings.append(dict(type='binding_result_unverified', operation=result.get('operation'),

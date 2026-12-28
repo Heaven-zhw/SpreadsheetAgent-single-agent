@@ -90,8 +90,8 @@ case "$AGENT_POLICY" in
   *) echo "不支持的 AGENT_POLICY：$AGENT_POLICY" >&2; exit 1 ;;
 esac
 case "$GROUNDING_MODE" in
-  off|header|hierarchical|candidate) ;;
-  *) echo "GROUNDING_MODE 仅支持 off/header/hierarchical/candidate" >&2; exit 1 ;;
+  off|header|hierarchical) ;;
+  *) echo "GROUNDING_MODE 仅支持 off/header/hierarchical" >&2; exit 1 ;;
 esac
 if [[ ! "$ENABLE_REGION_PROBE$ENABLE_EXECUTION_VERIFICATION$STRICT_EXECUTION_VERIFICATION$ENABLE_OUTPUT_AUDIT" =~ ^[01]{4}$ ]]; then
   echo "功能开关仅支持 0 或 1" >&2

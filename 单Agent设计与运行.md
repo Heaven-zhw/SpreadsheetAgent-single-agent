@@ -75,12 +75,11 @@ Linux图片由“区域复制到临时工作簿 → LibreOffice导出PDF → 转
 | 仅 `--enable_region_probe` | `read_excel_region` 可附带局部摘要，另提供 `probe_region`。模型可以直接使用 Python 或提交，绑定工具关闭。 |
 | `--grounding_mode header` | 提供 `probe_region` 和 `resolve_binding`，按单个表头名称定位。 |
 | `--grounding_mode hierarchical` | 提供两个结构工具，支持合并层级路径和标签排除。叠加 Probe 开关可以同时获得局部摘要。 |
-| `--grounding_mode candidate` | Probe 返回带 `candidate_id` 的候选绑定，模型通过 `select_binding` 选择候选。候选模式不会强制绑定，无法确定时可以直接使用 Python。 |
 | `--enable_execution_verification` | 对已有 binding/evidence 做通用访问和执行一致性检查。默认是软验证，不隐式开启工作簿审计。 |
 | `--strict_execution_verification` | 将确定性的 ECV warning 升级为试运行硬失败。只在需要严格诊断时开启。 |
 | `--enable_output_audit` | 独立审计最终 Excel 或文本产物。它不依赖 ESBA 或 ECV。 |
 
-首轮仍读原始区域。Probe 的自动触发以读表结果中的结构信号为准，保留合并范围、重复表头、合计行等提示，不因问题关键词强制调用 Probe。工具按请求返回候选表头、合并范围和可能的汇总行。默认搜索前 40 行表头、最多 5000 行汇总标签，可用 `range` 调整窗口。header 和 hierarchical 模式沿用 `resolve_binding`，candidate 模式改为可选的 `select_binding`。
+首轮仍读原始区域。Probe 的自动触发以读表结果中的结构信号为准，保留合并范围、重复表头、合计行等提示，不因问题关键词强制调用 Probe。工具按请求返回候选表头、合并范围和可能的汇总行。默认搜索前 40 行表头、最多 5000 行汇总标签，可用 `range` 调整窗口。header 和 hierarchical 模式沿用 `resolve_binding`。
 
 查找冲突时返回候选坐标和路径，允许调整参数重试或用 openpyxl 直接核对。相同结构查询只执行一次。累计两次失败后临时隐藏结构工具，优先用 Python 检查，成功后可以继续定位。获得工作簿观察后，最后三轮优先完成 legacy 所需的截图、LaTeX、提交和试运行修复。结构工具的调用次数和访问标记都不作为提交条件。
 
@@ -99,14 +98,6 @@ profit = sum(revenue) - sum(cost)  # 示例假定两列均为数值
 context.report_result(profit, "difference", ["Sales!G3", "Sales!H3"])
 print(profit)
 ```
-
-candidate 模式不要求模型重新拼接表头路径。Probe 返回 `candidate_bindings`，模型只提交候选 ID。
-
-```text
-probe_region → candidate_bindings → select_binding(candidate_id) → binding_id
-```
-
-候选对象包含 `header_range`、`header_path`、`data_range`、原始 Excel 行号、附近标签、样例记录和边界说明。选中的 binding 可以在新内核中通过表头语义重新定位。多列读取使用 `context.records([...])`，返回带 `excel_row` 的记录，避免用独立列表下标配对。候选为空或存在歧义时直接使用 Python。
 
 系统按真实合并关系和连续记录推断范围。默认 `all_records` 检查表头下方最多 10000 行，遇到空行或合计标签时停止。后面仍有数据时查看 `evidence.boundary_note`，核对是否需要合并其他分区。`exclude_labels` 指定跳过并继续的标签。`range` 用于限定表头搜索窗口，`visible_range` 还会用它限制结束行。每个新内核根据当前输入重新定位。可继续使用直接坐标，横向排列可用 `bind_cells(..., axis="row")`。
 
@@ -329,9 +320,6 @@ GROUNDING_MODE=header bash run_single_agent.sh --dry-run
 # C：多级表头定位
 GROUNDING_MODE=hierarchical bash run_single_agent.sh --dry-run
 
-# Candidate：候选绑定定位，不要求模型手写 header_path
-GROUNDING_MODE=candidate bash run_single_agent.sh --dry-run
-
 # D：执行一致性验证。默认是软验证
 ENABLE_EXECUTION_VERIFICATION=1 bash run_single_agent.sh --dry-run
 
@@ -353,7 +341,7 @@ ENABLE_EXECUTION_VERIFICATION=1 STRICT_EXECUTION_VERIFICATION=1 \
 bash run_single_agent.sh --dry-run
 ```
 
-去掉 `--dry-run` 才会真正启动实验。脚本自动把已开启的 `probe`、`header`、`hierarchical`、`candidate`、`ecv`、`strict_ecv` 或 `output_audit` 写入目录标签。每条命令都是独立实验，比较时固定模型、策略、任务集、轮数和评分模式。`GROUNDING_MODE=off` 的行为保持基线，`ENABLE_REGION_PROBE=1` 仍只提供 Probe 能力，不会自动开启定位或 ECV。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。
+去掉 `--dry-run` 才会真正启动实验。脚本自动把已开启的 `probe`、`header`、`hierarchical`、`ecv`、`strict_ecv` 或 `output_audit` 写入目录标签。每条命令都是独立实验，比较时固定模型、策略、任务集、轮数和评分模式。`GROUNDING_MODE=off` 的行为保持基线，`ENABLE_REGION_PROBE=1` 仍只提供 Probe 能力，不会自动开启定位或 ECV。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。
 
 ```bash
 python -u spreadsheet.py "${COMMON_ARGS[@]}" --dataset verified --task_ids 105-24 \

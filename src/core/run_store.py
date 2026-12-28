@@ -159,7 +159,8 @@ def experiment_metrics(events):
                 for issue in report.get('errors', []) + report.get('warnings', []):
                     anomalies[issue['type'] if isinstance(issue, dict) else issue] += 1
     return dict(tool_calls=tools, tokens=tokens, tokens_by_action=tool_tokens, missing_usage=missing_usage,
-                bind_cells=stages, binding_usage=binding_usage, binding_failures=failures, audit_anomalies=anomalies,
+                bind_cells=stages, binding_usage=binding_usage,
+                binding_failures=failures, audit_anomalies=anomalies,
                 repair_attempts=sum(repairs.values()), repair_results=repairs)
 
 

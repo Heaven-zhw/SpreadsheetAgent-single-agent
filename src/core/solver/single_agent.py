@@ -90,7 +90,7 @@ The agenda is your revisable working state, not a correctness oracle or a tool-u
 
 TOOLS = [utils.read_excel_region_tool, utils.python_tool,
          utils.convert_excel_to_image_tool, utils.convert_excel_to_latex_tool]
-OPTIONAL_TOOLS = [utils.probe_region_tool, utils.resolve_binding_tool, utils.select_binding_tool]
+OPTIONAL_TOOLS = [utils.probe_region_tool, utils.resolve_binding_tool]
 # A constrained final action lets the model choose to finish while the server
 # enforces required tool parameters. This is not an extra agent/model call.
 TOOLS = json.loads(json.dumps(TOOLS))
@@ -170,18 +170,7 @@ boundaries. It can scan beyond the 400-cell preview. Confirm the full record spa
 If probing fails, inspect cells directly in Python.
 """
     if grounding_mode != 'off':
-        if grounding_mode == 'candidate':
-            prompt += """
-In candidate mode, probe_region returns candidate_bindings. Select one with
-select_binding using only its candidate_id. Do not invent header_path, scope,
-exclude_labels, coordinates, or row offsets. Candidate selection is optional and
-never blocks a Python fallback.
-Use context.values(binding_id), context.read(binding_id), or context.records([...])
-in Python. The records API keeps multiple columns aligned by their original Excel
-row number. Keep filtering, grouping and ranking in Python.
-"""
-        else:
-            prompt += """
+        prompt += """
 After probing, copy ONE header_path from header_candidates into resolve_binding per metric.
 For comparisons bind all relevant columns together using additional_paths. Keep row filters separate.
 For ambiguous matches narrow the header range. If unresolved, verify the records in openpyxl.
@@ -193,7 +182,7 @@ Use ws.cell() for other coordinates. Check whether any excluded or blank rows ma
 """
         if grounding_mode == 'header':
             prompt += 'Use only leaf names, e.g. header_path=["Revenue"], additional_paths=[["Cost"]].\n'
-        elif grounding_mode == 'hierarchical':
+        else:
             prompt += 'Example: header_path=["Group","3"], additional_paths=[["Group","6"]].\n'
         if enable_execution_verification:
             prompt += ('Check complete numeric aggregates before submitting, e.g. '
@@ -230,7 +219,7 @@ class SingleAgent:
                                  tool_choice='auto', parallel_tool_calls=False)
         self.enable_region_probe = kwargs.get('enable_region_probe', False)
         self.grounding_mode = kwargs.get('grounding_mode', 'off')
-        if self.grounding_mode not in ('off', 'header', 'hierarchical', 'candidate'):
+        if self.grounding_mode not in ('off', 'header', 'hierarchical'):
             raise ValueError('Unknown grounding_mode')
         self.enable_execution_verification = kwargs.get('enable_execution_verification', False)
         self.strict_execution_verification = kwargs.get('strict_execution_verification', False)
@@ -254,8 +243,6 @@ class SingleAgent:
             python_tool['description'] += (
                 ' Start with context.values(binding_id) for a bound column. Only returned IDs exist. '
                 'Use openpyxl for additional unbound columns.')
-        if self.grounding_mode == 'candidate':
-            self.tools.append(json.loads(json.dumps(utils.select_binding_tool)))
         if self.agent_policy != 'legacy':
             for tool in self.tools:
                 function = tool['function']
@@ -282,13 +269,12 @@ class SingleAgent:
         available_names = {tool['function']['name'] for tool in self.tools}
         grounding = self.grounding_mode != 'off'
         bindings = binding_state if grounding and binding_state is not None else []
-        candidate_registry = {}
         verify_bindings = grounding and options['enable_execution_verification']
         # Schedule each step once, separately from the mandatory legacy views.
         attempted = set()
         structure_calls = set()
         structure_failures = 0
-        structure_names = {'probe_region', 'resolve_binding', 'select_binding'}
+        structure_names = {'probe_region', 'resolve_binding'}
         structural_task = bool(STRUCTURE_TASK.search(question or ''))
         pending = None
         required = {name: reason for name, reason in (required_views(question=question)
@@ -502,8 +488,7 @@ class SingleAgent:
                                                  excel2image_url=self.excel2image_url,
                                                  enable_region_probe=self.enable_region_probe,
                                                  grounding_mode=self.grounding_mode, events=events,
-                                                 bindings=bindings,
-                                                 candidate_registry=candidate_registry)
+                                                 bindings=bindings)
                         raw_output = result.pop('raw_output', None)
                         image = result.pop('image_message', None)
                         if image:
@@ -517,66 +502,24 @@ class SingleAgent:
                         event['status'] = 'error' if failed else 'ok'
                         if not failed:
                             successful.add(name)
-                            if name in ('execute_python', 'resolve_binding', 'select_binding'):
+                            if name in ('execute_python', 'resolve_binding'):
                                 structure_failures = 0
                             if name == pending:
                                 pending = None
                             if name == 'probe_region':
                                 attempted.add(name)
                                 probe = json.loads(result['content'])
-                                if self.grounding_mode == 'candidate':
-                                    compact = probe.get('candidate_bindings') or []
-                                    usable = [item for item in compact
-                                              if item.get('data_range') and item.get('record_count', 0)]
-                                    if len(usable) == 1:
-                                        selected = candidate_registry.get(usable[0]['candidate_id'])
-                                        if selected:
-                                            binding = dict(selected)
-                                            binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
-                                            binding['scope'] = 'all_records'
-                                            binding['requested_range'] = None
-                                            binding['exclude_labels'] = []
-                                            binding['python'] = f"values = context.values({binding['binding_id']!r})"
-                                            bindings[:] = [b for b in bindings
-                                                           if b['binding_id'] != binding['binding_id']]
-                                            bindings.append(binding)
-                                            event['binding_ids'] = [binding['binding_id']]
-                                            event['candidate_auto_selected'] = binding['candidate_id']
-                                            feedback.append('One candidate was registered automatically. Use its binding_id in Python.')
-                                    elif len(usable) > 1:
-                                        pending = 'select_binding'
-                                        feedback.append('Select one or more candidate_ids from candidate_bindings. '
-                                                         'Do not run another probe for this region.')
-                                    else:
-                                        event['candidate_unavailable'] = True
-                                        feedback.append('candidate_unavailable. Continue with ordinary Python inspection.')
-                                if (grounding and self.grounding_mode != 'candidate' and not bindings
+                                if (grounding and not bindings
                                         and 'resolve_binding' not in attempted
                                         and (structural_task or probe.get('requires_binding'))
                                         and probe.get('header_candidates')):
                                     pending = 'resolve_binding'
                                     feedback.append('Copy one header_path. Include other metrics in additional_paths '
                                                     'as separate paths. Apply row filters in Python.')
-                            elif name in ('resolve_binding', 'select_binding'):
+                            elif name == 'resolve_binding':
                                 attempted.add(name)
                                 response_data = json.loads(result['content'])
-                                if name == 'select_binding':
-                                    resolved = []
-                                    for candidate_id in response_data.get('candidate_ids', []):
-                                        if candidate_id not in candidate_registry:
-                                            continue
-                                        binding = dict(candidate_registry[candidate_id])
-                                        binding['binding_id'] = f"{binding['sheet']}!{binding['header_cell']}"
-                                        binding['scope'] = 'all_records'
-                                        binding['requested_range'] = None
-                                        binding['exclude_labels'] = []
-                                        binding['candidate_mode'] = True
-                                        binding['python'] = f"values = context.values({binding['binding_id']!r})"
-                                        resolved.append(binding)
-                                    if not resolved:
-                                        raise ValueError('candidate_id_invalid: selection returned no registered candidates')
-                                else:
-                                    resolved = response_data.get('bindings') or [response_data]
+                                resolved = response_data.get('bindings') or [response_data]
                                 ids = [b['binding_id'] for b in resolved]
                                 bindings[:] = [b for b in bindings if b['binding_id'] not in ids]
                                 bindings.extend(resolved)
@@ -746,7 +689,7 @@ def add_agent_arguments(parser):
     parser.add_argument('--run_name', help='Exact directory name under src/outs; overrides --suffix and automatic prefixes.')
     parser.add_argument('--agent_policy', choices=['legacy', 'autonomous', 'agenda'], default='agenda')
     parser.add_argument('--enable_region_probe', action='store_true')
-    parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical', 'candidate'], default='off')
+    parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical'], default='off')
     parser.add_argument('--enable_execution_verification', action='store_true',
                         help='Record binding execution consistency checks.')
     parser.add_argument('--strict_execution_verification', action='store_true',

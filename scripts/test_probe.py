@@ -80,14 +80,13 @@ class ProbeTests(unittest.TestCase):
 
     def test_flag_isolation(self):
         for policy in ('legacy', 'autonomous', 'agenda'):
-            for mode in ('off', 'header', 'hierarchical', 'candidate'):
+            for mode in ('off', 'header', 'hierarchical'):
                 for probe in (False, True):
                     solver = agent.SingleAgent(agent_policy=policy, enable_region_probe=probe, grounding_mode=mode)
                     names = [tool['function']['name'] for tool in solver.tools]
                     self.assertEqual(len(names), len(set(names)))
                     self.assertEqual('probe_region' in names, probe or mode != 'off')
-                    self.assertEqual('resolve_binding' in names, mode in ('header', 'hierarchical'))
-                    self.assertEqual('select_binding' in names, mode == 'candidate')
+                    self.assertEqual('resolve_binding' in names, mode != 'off')
                     if mode == 'off':
                         self.assertNotIn('resolve_binding', agent.system_prompt_for(policy, probe, mode))
         self.assertEqual(agent.system_prompt_for('legacy'), agent.SYSTEM_PROMPT)

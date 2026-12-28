@@ -134,8 +134,6 @@ class _BindingContext:
         book = _binding_load_workbook(binding['path'], data_only=False)
         try:
             sheet = book[binding['sheet']]
-            if binding.get('candidate_mode') and binding.get('coordinates'):
-                return [sheet[coordinate] for coordinate in binding['coordinates']]
             resolved = resolve_binding_from_sheet(
                 sheet, binding['header_path'], binding['scope'], binding['requested_range'],
                 binding['exclude_labels'])
@@ -157,7 +155,6 @@ class _BindingContext:
             raise ValueError('Binding contains no cells')
         actual_range = cells[0].coordinate + ':' + cells[-1].coordinate
         print('__BIND_ACCESS__' + json.dumps(dict(binding_id=binding.get('binding_id'),
-              candidate_id=binding.get('candidate_id'), sheet=binding.get('sheet'),
               excel_rows=[cell.row for cell in cells],
               data_range=actual_range, declared_data_range=binding.get('data_range'),
               record_count=len(cells), reference=reference,
@@ -226,7 +223,6 @@ class _BindingContext:
         else:
             reason = None
         print('__BIND_RESULT__' + json.dumps(dict(operation=operation, binding_ids=ids,
-              candidate_ids=[self._bindings[key].get('candidate_id') for key in ids],
               claimed=result, expected=expected, status=status, verification_reason=reason,
               aligned=aligned), ensure_ascii=False, default=str) + '__')
         return result
@@ -246,7 +242,7 @@ class _BindingContext:
 
 @lru_cache(maxsize=4)
 def _source(mode, binding_text=''):
-    if mode not in ('header', 'hierarchical', 'candidate'):
+    if mode not in ('header', 'hierarchical'):
         raise ValueError('Unknown grounding mode')
     bindings = json.loads(binding_text) if binding_text else []
     context = _context_source(bindings) if bindings else ''
