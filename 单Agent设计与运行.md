@@ -353,12 +353,12 @@ ENABLE_EXECUTION_VERIFICATION=1 STRICT_EXECUTION_VERIFICATION=1 \
 bash run_single_agent.sh --dry-run
 ```
 
-去掉 `--dry-run` 才会真正启动实验。脚本自动把已开启的 `probe`、`header`、`hierarchical`、`candidate`、`audit`、`strict_ecv` 或 `output_audit` 写入目录标签。每条命令都是独立实验，比较时固定模型、策略、任务集、轮数和评分模式。`GROUNDING_MODE=off` 的行为保持基线，`ENABLE_REGION_PROBE=1` 仍只提供 Probe 能力，不会自动开启定位或 ECV。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。
+去掉 `--dry-run` 才会真正启动实验。脚本自动把已开启的 `probe`、`header`、`hierarchical`、`candidate`、`ecv`、`strict_ecv` 或 `output_audit` 写入目录标签。每条命令都是独立实验，比较时固定模型、策略、任务集、轮数和评分模式。`GROUNDING_MODE=off` 的行为保持基线，`ENABLE_REGION_PROBE=1` 仍只提供 Probe 能力，不会自动开启定位或 ECV。直接用 Python 时，显式 `--run_name` 仍按原样使用。第 6.1 节的终端中可按以下命令运行小样本。
 
 ```bash
 python -u spreadsheet.py "${COMMON_ARGS[@]}" --dataset verified --task_ids 105-24 \
   --enable_region_probe --grounding_mode hierarchical --enable_execution_verification \
-  --run_name "debug_verified__legacy__probe__hierarchical__audit__${RUN_TAG}"
+  --run_name "debug_verified__legacy__probe__hierarchical__ecv__${RUN_TAG}"
 python -u realhit.py "${COMMON_ARGS[@]}" --enable_region_probe --grounding_mode hierarchical \
   --run_name "realhitbench_2384__legacy__probe__hierarchical__${RUN_TAG}"
 ```

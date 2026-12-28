@@ -116,7 +116,7 @@ if [[ "$ENABLE_OUTPUT_AUDIT" == 1 ]]; then
 fi
 if [[ "$ENABLE_EXECUTION_VERIFICATION" == 1 ]]; then
   COMMON_ARGS+=(--enable_execution_verification)
-  FEATURE_TAG+="__audit"
+  FEATURE_TAG+="__ecv"
 fi
 case "$EVAL_VERSION" in
   augment|official|aug_recalc|offic_recalc) ;;

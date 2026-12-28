@@ -690,7 +690,7 @@ def resolve_run_name(args, dataset=None):
     if features['grounding_mode'] != 'off':
         suffix += '_' + features['grounding_mode']
     if features['enable_execution_verification']:
-        suffix += '_audit'
+        suffix += '_ecv'
     if features['strict_execution_verification']:
         suffix += '_strict'
     if features['enable_output_audit']:

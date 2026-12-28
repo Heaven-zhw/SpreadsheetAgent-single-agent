@@ -38,7 +38,7 @@ bash run_single_agent.sh
 ENABLE_OUTPUT_AUDIT=1 \
 bash run_single_agent.sh
 
-## probe + audit
+## probe + Output Audit
 ENABLE_OUTPUT_AUDIT=1 \
 ENABLE_REGION_PROBE=1 \
 bash run_single_agent.sh
