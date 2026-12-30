@@ -115,10 +115,15 @@ def experiment_metrics(events):
     tools, tokens, failures, anomalies, repairs = (Counter() for _ in range(5))
     stages, tool_tokens = {}, {}
     binding_usage = Counter()
+    views = {}
     missing_usage = 0
     for event in events:
         if event.get('name'):
             tools[event['name']] += 1
+        for hint in event.get('view_recommendations', []):
+            counts = views.setdefault(hint['tool'], dict(recommended=0, matched=0))
+            counts['recommended'] += 1
+            counts['matched'] += int('matched_turn' in hint)
         if 'usage' in event:
             usage = event['usage'] or {}
             if not usage:
@@ -158,10 +163,13 @@ def experiment_metrics(events):
             if report:
                 for issue in report.get('errors', []) + report.get('warnings', []):
                     anomalies[issue['type'] if isinstance(issue, dict) else issue] += 1
-    return dict(tool_calls=tools, tokens=tokens, tokens_by_action=tool_tokens, missing_usage=missing_usage,
-                bind_cells=stages, binding_usage=binding_usage,
-                binding_failures=failures, audit_anomalies=anomalies,
-                repair_attempts=sum(repairs.values()), repair_results=repairs)
+    metrics = dict(tool_calls=tools, tokens=tokens, tokens_by_action=tool_tokens, missing_usage=missing_usage,
+                   bind_cells=stages, binding_usage=binding_usage,
+                   binding_failures=failures, audit_anomalies=anomalies,
+                   repair_attempts=sum(repairs.values()), repair_results=repairs)
+    if views:
+        metrics['view_recommendations'] = views
+    return metrics
 
 
 def compact_record(record, out_dir, save_images=True):

@@ -15,7 +15,7 @@ MODEL_URL="http://10.26.35.37:33374/v1"
 MODEL_TAG="gemma4_12b_it"
 # MODEL_TAG="qwen3_5_9b"
 
-AGENT_POLICY="${AGENT_POLICY:-legacy}"  # legacy / autonomous / agenda
+AGENT_POLICY="${AGENT_POLICY:-legacy}"  # legacy / autonomous / agenda / adaptive
 
 # 独立开关，可在运行命令前设置同名环境变量。
 ENABLE_REGION_PROBE="${ENABLE_REGION_PROBE:-0}"
@@ -86,7 +86,7 @@ for TAG in "$MODEL_TAG" "$RUN_TAG"; do
   fi
 done
 case "$AGENT_POLICY" in
-  legacy|autonomous|agenda) ;;
+  legacy|autonomous|agenda|adaptive) ;;
   *) echo "不支持的 AGENT_POLICY：$AGENT_POLICY" >&2; exit 1 ;;
 esac
 case "$GROUNDING_MODE" in

@@ -1,6 +1,6 @@
 # 单 Agent 设计与运行
 
-更新日期：2026-12-24。本文以当前代码为准，项目路径为 `/data5/hanwen/SpreadsheetAgent-single-agent`。如果第一次接触这个项目，先读第1–4节了解流程，再按第5–6节运行，最后通过第7节查看结果。
+更新于 2026-12-30。本文以当前代码为准，项目路径为 `/data5/hanwen/SpreadsheetAgent-single-agent`。如果第一次接触这个项目，先读第1–4节了解流程，再按第5–6节运行，最后通过第7节查看结果。
 
 ## 1. 这个项目做什么
 
@@ -101,7 +101,7 @@ print(profit)
 
 系统按真实合并关系和连续记录推断范围。默认 `all_records` 检查表头下方最多 10000 行，遇到空行或合计标签时停止。后面仍有数据时查看 `evidence.boundary_note`，核对是否需要合并其他分区。`exclude_labels` 指定跳过并继续的标签。`range` 用于限定表头搜索窗口，`visible_range` 还会用它限制结束行。每个新内核根据当前输入重新定位。可继续使用直接坐标，横向排列可用 `bind_cells(..., axis="row")`。
 
-### 三种策略是什么
+### 四种策略如何选择工具
 
 通过 `--agent_policy` 指定：
 
@@ -110,8 +110,24 @@ print(profit)
 | `legacy` | 视觉关键词触发截图要求；相关选区有合并时要求LaTeX，复杂合并再要求截图 | 合作者的强制多视图单Agent版本，**不是原两阶段基线** |
 | `autonomous` | 模型按当前信息需要决定是否看图或LaTeX，没有模态种类配额 | 较简单的自主工具选择版本 |
 | `agenda` | autonomous基础上增加子目标、状态和证据ID，可通过task_update更新 | 增加任务清单，帮助模型记录还有什么没做 |
+| `adaptive` | 读表后按原问题与局部观察推荐 LaTeX 或截图，模型可跳过 | 保留多视图提示，允许已有证据充分时直接提交 |
 
-**代码默认是agenda；本文命令显式使用legacy，延续合作者的实验设置。** 三种策略共用首轮读表、轮次上限和末轮提交安排。任务清单只检查引用是否存在，不验证语义正确，也不强制所有目标完成才能提交。
+**Python 命令行默认使用 `agenda`，运行脚本默认使用 `legacy`。** 四种策略共用首轮读表和轮次上限。任务清单只检查引用是否存在，不验证语义正确，也不强制所有目标完成才能提交。
+
+### Adaptive 如何推荐视图
+
+每次成功读取区域后，系统根据原问题、原始行列和合并信息，最多推荐一个工具并给出工作表、建议范围和具体原因。没有明显线索就不提示。推荐不占用单独一轮，不触发额外模型调用，也不加入提交前的必需视图。
+
+| 优先级从高到低 | 推荐 | 级别 |
+|---|---|---|
+| 输入中的高亮、字体、底色等可能决定选择哪些记录 | 截图 | 2 |
+| 表头标签重复或存在跨行合并 | LaTeX | 2 |
+| 两组相邻的非空列之间有空列，可能存在并排表格 | 截图 | 1 |
+| 多个横向合并范围的列边界不同 | LaTeX | 1 |
+
+级别 2 表示优先核对，级别 1 表示可选提示。单个横向合并标题本身不触发推荐。样式判断使用中英文关键词，尽量区分按已有样式筛选和设置输出样式，可能误判。每次会话按工具、文件、工作表、推荐区域和原因去重。成功查看过的视图已覆盖推荐范围时会跳过。RealHiT 原表与交换表分别记录。
+
+以 20 轮为例，取得有效观察后，第 18 轮提醒只核实剩余疑点，第 19 轮建议尽早提交以便修复，第 20 轮指定 `submit_result`。最后两轮不再新增视图提示。Probe、定位、ECV 和 Output Audit 仍由各自开关控制。启用 Probe 或定位后，常规探索阶段保留原有的结构工具调度。审计失败后的单次修复沿用原流程。
 
 ## 4. 数据、执行与评分怎样连接
 
@@ -305,11 +321,15 @@ python -u spreadsheet.py "${COMMON_ARGS[@]}" \
 
 ### 6.3 消融实验
 
-在项目根目录使用以下命令预览脚本中 DATASETS 所选的配置。去掉 `--dry-run` 才会启动推理。脚本默认策略为 legacy，可在命令前指定 `AGENT_POLICY=autonomous` 或 `AGENT_POLICY=agenda`。比较时固定模型、策略、任务集、轮数和评分模式。
+在项目根目录使用以下命令预览脚本中 DATASETS 所选的配置。去掉 `--dry-run` 才会启动推理。脚本默认策略为 legacy，可用 `AGENT_POLICY` 切换。比较策略时固定模型、功能开关、任务集、轮数和评分模式。
 
 ```bash
 # Baseline：Probe、定位、ECV 和 Output Audit 全部关闭
 bash run_single_agent.sh --dry-run
+
+# Adaptive 单独运行或搭配其他模块
+AGENT_POLICY=adaptive bash run_single_agent.sh --dry-run
+AGENT_POLICY=adaptive ENABLE_REGION_PROBE=1 GROUNDING_MODE=hierarchical bash run_single_agent.sh --dry-run
 
 # A：增强区域感知
 ENABLE_REGION_PROBE=1 bash run_single_agent.sh --dry-run
@@ -414,6 +434,7 @@ completed表示求解/执行流程完成，不代表答对；正确性看具体�
 | 字段 | 统计口径 |
 |---|---|
 | `tool_calls` | 各工具请求次数，含提交和失败请求 |
+| `view_recommendations` | 有推荐时按工具记录 `recommended` 和 `matched`。后者统计同一会话中随后成功调用同一工具、同一文件和工作表且选区相交的推荐数。一次调用可能匹配多条推荐。读表事件保留级别、原因、范围和首次匹配轮次 `matched_turn`。匹配只能表示发生过相关调用，无法证明模型使用了该证据。 |
 | `tokens`、`tokens_by_action` | 服务返回的输入、输出和总 Token，按请求轮次归属。多工具同轮计入 multiple，无工具计入 no_tool，缺少 usage 的轮次计入 missing_usage |
 | `bind_cells`、`binding_failures` | 探索、试运行和各正式用例分别统计调用、成功、冲突，按原因汇总失败。依据内核返回的输出标记统计，超时或重定向标准输出可能漏记 |
 | `binding_usage` | `resolved` 统计成功注册的列次，`failed_lookups` 和 `fallbacks` 记录失败与回退提示，`exploration_accesses`、`trial_accesses` 等按阶段统计访问，`reports_*` 统计重算状态。每轮事件中的 `tool_choice` 记录请求指定的工具 |
@@ -447,7 +468,8 @@ completed表示求解/执行流程完成，不代表答对；正确性看具体�
 | 文件 | 职责 |
 |---|---|
 | [src/core/solver/spreadsheet.py](src/core/solver/spreadsheet.py) | 一题电子表格任务：构造提示、挂载、提交试跑、正式执行和评分 |
-| [src/core/solver/single_agent.py](src/core/solver/single_agent.py) | 主模型工具循环、三种策略、提交条件、预检和参数 |
+| [src/core/solver/single_agent.py](src/core/solver/single_agent.py) | 主模型工具循环、四种策略、提交条件、预检和参数 |
+| [src/core/solver/adaptive_views.py](src/core/solver/adaptive_views.py) | Adaptive 视图推荐、去重与后续调用匹配 |
 | [src/core/region_probe.py](src/core/region_probe.py) | 局部摘要、独立结构探测和列绑定 |
 | [src/core/sheet_ground.py](src/core/sheet_ground.py) | 行列定位、辅助函数源码注入及调用统计 |
 | [src/core/trial_audit.py](src/core/trial_audit.py) | 试运行变化检查和异常分类 |

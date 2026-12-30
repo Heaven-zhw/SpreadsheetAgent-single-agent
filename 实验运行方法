@@ -11,6 +11,12 @@ python excel2image_linux.py
 # Baseline
 bash run_single_agent.sh
 
+# Adaptive 自适应多视图策略，模型可跳过推荐直接提交
+AGENT_POLICY=adaptive bash run_single_agent.sh
+
+# Adaptive + Probe，可按需叠加其他独立开关
+AGENT_POLICY=adaptive ENABLE_REGION_PROBE=1 bash run_single_agent.sh
+
 # A：增强区域感知
 ENABLE_REGION_PROBE=1 \
 bash run_single_agent.sh

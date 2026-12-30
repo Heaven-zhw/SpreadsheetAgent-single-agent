@@ -15,6 +15,7 @@ from .. import utils
 from ..utils import stage_workbook
 from ..trial_audit import TrialMismatch
 from ..ecv import binding_access_report, binding_result_report
+from .adaptive_views import AdaptiveViews, IMAGE, LATEX
 from .task_state import TaskState, TASK_UPDATE_SCHEMA
 
 
@@ -65,6 +66,14 @@ For a question-answering task submit the answer in the requested format.
 # Keep the old prompt/policy selectable for controlled, fresh subset comparisons.
 _VIEW_START = SYSTEM_PROMPT.index('Actively use complementary views')
 _VIEW_END = SYSTEM_PROMPT.index('Use Python for searches', _VIEW_START)
+ADAPTIVE_PROMPT = (SYSTEM_PROMPT[:_VIEW_START] + '''Check the structure relevant to your question as you read.
+When labels repeat or merged headers obscure a column or group, use convert_excel_to_latex
+on the local headers and a few records to verify the mapping to Excel coordinates.
+When input appearance or block layout affects selection, use convert_excel_to_image
+on the relevant region or inspect exact styles in Python. An output formatting edit alone
+does not require a screenshot. Read-time suggestions are optional. Skip a view when the
+existing evidence resolves the issue. You may submit as soon as the answer is supported.
+''' + SYSTEM_PROMPT[_VIEW_END:])
 AUTONOMOUS_PROMPT = (SYSTEM_PROMPT[:_VIEW_START] + '''Choose each observation to resolve a specific remaining uncertainty in the task.
 Use local LaTeX when merged headers or group membership remain ambiguous.
 Use a screenshot when INPUT appearance determines the selected records, or visual
@@ -87,6 +96,9 @@ not just after viewing the sheet. Keep original requirements even if an observat
 Use task_update on submit_result to account for remaining goals supported by prior observations.
 The agenda is your revisable working state, not a correctness oracle or a tool-usage quota.
 '''
+
+POLICY_PROMPTS = {'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT,
+                  'agenda': AGENDA_PROMPT, 'adaptive': ADAPTIVE_PROMPT}
 
 TOOLS = [utils.read_excel_region_tool, utils.python_tool,
          utils.convert_excel_to_image_tool, utils.convert_excel_to_latex_tool]
@@ -162,7 +174,7 @@ def feature_options(args, dataset=None):
 def system_prompt_for(policy, enable_region_probe=False, grounding_mode='off',
                       enable_execution_verification=False, strict_execution_verification=False,
                       enable_output_audit=False, workbook=True):
-    prompt = {'legacy': SYSTEM_PROMPT, 'autonomous': AUTONOMOUS_PROMPT, 'agenda': AGENDA_PROMPT}[policy]
+    prompt = POLICY_PROMPTS[policy]
     if enable_region_probe or grounding_mode != 'off':
         prompt += """
 Use probe_region for repeated/merged headers, summaries, aggregation, comparisons or uncertain
@@ -225,7 +237,7 @@ class SingleAgent:
         self.strict_execution_verification = kwargs.get('strict_execution_verification', False)
         self.enable_output_audit = kwargs.get('enable_output_audit', False)
         self.agent_policy = kwargs.get('agent_policy', 'agenda')
-        if self.agent_policy not in ('legacy', 'autonomous', 'agenda'):
+        if self.agent_policy not in POLICY_PROMPTS:
             raise ValueError('Unknown agent_policy')
         self.tools = json.loads(json.dumps(TOOLS))
         if self.enable_region_probe or self.grounding_mode != 'off':
@@ -253,14 +265,20 @@ class SingleAgent:
                     function['parameters']['properties']['task_update'] = TASK_UPDATE_SCHEMA
 
     def run(self, prompt, mount_dir, messages, events, trace_path, submit=None, question=None,
-            binding_state=None):
+            binding_state=None, direct_retry=False):
         """Mutate supplied trace lists so callers retain evidence on every failure."""
         options = feature_options(self, None if submit else 'realhit')
         system_prompt = system_prompt_for(self.agent_policy, **options, workbook=bool(submit))
-        messages.extend([dict(role='system', content=system_prompt), dict(role='user', content=prompt)])
-        agenda = TaskState() if self.agent_policy == 'agenda' else None
+        if direct_retry:
+            # Keep the original evidence and answer in the same conversation. The
+            # retry gets one plain-text generation and must not reopen evidence tools.
+            messages.append(dict(role='user', content=prompt))
+        else:
+            messages.extend([dict(role='system', content=system_prompt), dict(role='user', content=prompt)])
+        agenda = TaskState() if self.agent_policy == 'agenda' and not direct_retry else None
+        adaptive = AdaptiveViews(question) if self.agent_policy == 'adaptive' and not direct_retry else None
         client = ClientJupyterKernel(self.code_exec_url, mount_dir)
-        observed = False
+        observed = direct_retry
         incomplete_responses = 0
         recover_generation = False
         failed_actions = {}
@@ -277,7 +295,8 @@ class SingleAgent:
         structure_names = {'probe_region', 'resolve_binding'}
         structural_task = bool(STRUCTURE_TASK.search(question or ''))
         pending = None
-        required = {name: reason for name, reason in (required_views(question=question)
+        required = {} if direct_retry else {
+            name: reason for name, reason in (required_views(question=question)
                     if self.agent_policy == 'legacy' else {}).items()
                     if name in available_names}
         successful = set()
@@ -314,13 +333,15 @@ class SingleAgent:
 
         save('running')
         try:
-            for turn in range(1, self.max_turns + 2):
+            turn_limit = 1 if direct_retry else self.max_turns + 1
+            for turn in range(1, turn_limit + 1):
                 if repair and turn > repair['turn']:
                     break
                 if turn > self.max_turns and not repair:
                     break
                 parameters = dict(self.model_params)
-                finishing = repair is not None or (observed and turn > max(1, self.max_turns - 3))
+                remaining = self.max_turns - turn + 1
+                finishing = repair is not None or (observed and turn > 1 and remaining <= (1 if adaptive else 3))
                 # Do not allow alternating probe/binding failures to consume the remaining turns.
                 hidden = set() if finishing else {avoid_tool}
                 if structure_failures >= 2 or finishing:
@@ -330,12 +351,22 @@ class SingleAgent:
                 if recover_generation:
                     parameters.update(chat_template_kwargs={'enable_thinking': False}, tool_choice='required')
                     recover_generation = False
-                if turn == 1:
+                if direct_retry:
+                    # Do not call a tool or collect new evidence during a text
+                    # output-audit repair. Return a fresh answer directly.
+                    available_tools = []
+                    parameters['tool_choice'] = 'none'
+                elif turn == 1:
                     parameters['tool_choice'] = {'type': 'function', 'function': {'name': 'read_excel_region'}}
                 elif finishing:
-                    # Leave the last three turns for legacy views, submission and runtime repair.
                     name = missing_views()[0] if missing_views() else 'submit_result'
                     parameters['tool_choice'] = {'type': 'function', 'function': {'name': name}}
+                elif adaptive and observed and remaining <= 3:
+                    # Leave room for a last check or runtime repair without scheduling a lookup.
+                    reminder = ('3 turns left including this one. Check only unresolved evidence or submit.'
+                                if remaining == 3 else
+                                '2 turns left including this one. Prefer submitting now to leave a turn for repair.')
+                    messages.append(dict(role='user', content=reminder))
                 elif pending and pending not in hidden and turn < self.max_turns:
                     parameters['tool_choice'] = {'type': 'function', 'function': {'name': pending}}
                     attempted.add(pending)
@@ -502,6 +533,8 @@ class SingleAgent:
                         event['status'] = 'error' if failed else 'ok'
                         if not failed:
                             successful.add(name)
+                            if adaptive and name in (IMAGE, LATEX):
+                                adaptive.record_view(name, arguments, turn)
                             if name in ('execute_python', 'resolve_binding'):
                                 structure_failures = 0
                             if name == pending:
@@ -531,8 +564,8 @@ class SingleAgent:
                                                  record_count=resolved[0]['record_count'])
                                 feedback.append(f'Use context.values(id) with these IDs: {ids}. '
                                                 'For other columns use openpyxl. No import is needed.')
-                                if 'execute_python' not in attempted:
-                                    pending = 'execute_python'
+                                # Binding identifies candidate ranges, but the task may still
+                                # need more views or evidence before the first Python call.
                                 if verify_bindings:
                                     feedback.append('For full-column aggregates, call context.report_result '
                                                     'with your numeric result, operation and IDs in this execution.')
@@ -543,6 +576,11 @@ class SingleAgent:
                                     observation = {}
                                 if not isinstance(observation, dict):
                                     observation = {}
+                                if adaptive and remaining > 2:
+                                    recommendations = adaptive.recommend(observation, arguments, turn)
+                                    if recommendations:
+                                        event['view_recommendations'] = recommendations
+                                        feedback.extend(adaptive.message(hint) for hint in recommendations)
                                 hints = observation.get('region_probe') or {}
                                 if ('probe_region' in available_names and 'probe_region' not in attempted
                                         and (observation.get('merged_ranges') or hints.get('possible_totals')
@@ -665,6 +703,8 @@ def resolve_run_name(args, dataset=None):
             raise ValueError('run_name must start with a lowercase letter or digit and contain only a-z, 0-9, _, ., -')
         return explicit
     suffix = 'single_agent' + ('_' + args.suffix if args.suffix else '')
+    if getattr(args, 'agent_policy', None) == 'adaptive':
+        suffix += '_adaptive'
     if dataset and dataset != 'spreadsheet':
         suffix = dataset + '_' + suffix
     if args.top_p != 1.0 or args.temperature != 0:
@@ -687,7 +727,7 @@ def add_agent_arguments(parser):
     parser.add_argument('--model_name', help='Model ID; overrides SPREADSHEET_MODEL_NAME and MODEL_NAME.')
     parser.add_argument('--api_key', help='Defaults to API_KEY; none/null disables authentication.')
     parser.add_argument('--run_name', help='Exact directory name under src/outs; overrides --suffix and automatic prefixes.')
-    parser.add_argument('--agent_policy', choices=['legacy', 'autonomous', 'agenda'], default='agenda')
+    parser.add_argument('--agent_policy', choices=tuple(POLICY_PROMPTS), default='agenda')
     parser.add_argument('--enable_region_probe', action='store_true')
     parser.add_argument('--grounding_mode', choices=['off', 'header', 'hierarchical'], default='off')
     parser.add_argument('--enable_execution_verification', action='store_true',

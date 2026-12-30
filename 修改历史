@@ -35,4 +35,9 @@
 3、增加独立的 Output Audit。它单独由 ENABLE_OUTPUT_AUDIT 控制，不再由 ECV 间接触发。Excel 产物检查文件、工作表、目标区域、区域外写入和新增错误，文本产物检查答案是否为空以及格式和数字是否可解析。只有确定的错误才硬失败，边界不确定等情况只记录 warning。
 4、分开两个开关。ENABLE_EXECUTION_VERIFICATION 只控制 ECV，ENABLE_OUTPUT_AUDIT 只控制 Output Audit。两个开关可以分别打开或同时打开，RealHiT 和 SpreadsheetBench 不再偷偷改变 ECV 的开关含义，实验目录标签也会准确反映实际打开的功能。
 5、修正 Output Audit的事件记录错误和Output Audit误拦截。未填写 answer_sheet 或包含多个表名时，按现有评分器的区域解析规则定位。无法确定区域、原有公式缓存错误被写成相同错误值、整行移动带来的已有错误都只记警告。
+6、目前只要GROUNDING_MODE非off，probe就强制开启；GROUNDING_MODE非off修改成也让read_excel_region 返回额外的局部结构摘要
+
+20261229v4
+删除v3版添加的Grounding Mode=candidate。新加一个legacy的修改版adaptive
+
 

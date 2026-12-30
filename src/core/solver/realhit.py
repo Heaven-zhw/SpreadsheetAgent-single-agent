@@ -226,12 +226,35 @@ class RealHiTSolver:
             raise RuntimeError('Empty final answer submission')
         if self.agent.enable_output_audit:
             artifact = audit_output(answer=content, bindings=bindings)
-            audit_event = dict(artifact)
+            audit_event = dict(artifact, attempt=1)
             audit_event['artifact_kind'] = audit_event.get('kind')
             audit_event['kind'] = 'output_audit'
             events.append(audit_event)
             if artifact['errors']:
-                raise RuntimeError('Text output audit failed: ' + json.dumps(artifact, ensure_ascii=False))
+                # Text answers have no workbook submission to repair. Give the
+                # same conversation one direct regeneration, with tools disabled
+                # so the model cannot spend the retry collecting more evidence.
+                retry_prompt = (
+                    'Your previous final answer failed the text output audit. '
+                    'Generate one corrected final answer now. Do not call tools, '
+                    'request more evidence, or explain the repair. Return only the '
+                    'answer in the required format.\nAudit report: ' +
+                    json.dumps(artifact, ensure_ascii=False))
+                repair_event = dict(kind='output_audit_repair', attempt=2, status='started')
+                events.append(repair_event)
+                content = self.agent.run(
+                    retry_prompt, {str(workbook.parent): '/mnt/data/input'}, messages, events,
+                    None, question=data['Question'], binding_state=bindings, direct_retry=True)
+                retry_artifact = audit_output(answer=content, bindings=bindings)
+                retry_event = dict(retry_artifact, attempt=2)
+                retry_event['artifact_kind'] = retry_event.get('kind')
+                retry_event['kind'] = 'output_audit'
+                events.append(retry_event)
+                if retry_artifact['errors']:
+                    repair_event['status'] = 'failed'
+                    raise RuntimeError('Text output audit failed after one retry: ' +
+                                       json.dumps(retry_artifact, ensure_ascii=False))
+                repair_event['status'] = 'succeeded'
         trace['solution'] = content
         return content
 

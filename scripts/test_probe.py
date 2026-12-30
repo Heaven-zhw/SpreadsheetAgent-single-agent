@@ -67,6 +67,7 @@ class ProbeTests(unittest.TestCase):
 
         options.setdefault('agent_policy', 'autonomous')
         solver = solver or agent.SingleAgent(**options)
+        self.messages = messages
         with patch.object(utils, 'model_resp', side_effect=model), patch.object(
                 agent, 'ClientJupyterKernel') as kernel:
             kernel.return_value.execute.side_effect = execute
@@ -79,7 +80,7 @@ class ProbeTests(unittest.TestCase):
         return choices, events
 
     def test_flag_isolation(self):
-        for policy in ('legacy', 'autonomous', 'agenda'):
+        for policy in ('legacy', 'autonomous', 'agenda', 'adaptive'):
             for mode in ('off', 'header', 'hierarchical'):
                 for probe in (False, True):
                     solver = agent.SingleAgent(agent_policy=policy, enable_region_probe=probe, grounding_mode=mode)
@@ -301,7 +302,7 @@ print(context.report_result(sum(y)-sum(x), 'difference', ['Sheet!C2','Sheet!B2']
 """))
         choices, events = self.converse([self.read, self.probe, both, compute, self.submit],
                                         grounding_mode='hierarchical', enable_execution_verification=True)
-        self.assertEqual(choices[2:4], ['resolve_binding', 'execute_python'])
+        self.assertEqual(choices[2:4], ['resolve_binding', 'auto'])
         stats = experiment_metrics(events)
         self.assertEqual(stats['binding_usage']['resolved'], 2)
         self.assertEqual(stats['binding_usage']['exploration_accesses'], 2)
@@ -364,6 +365,62 @@ print(context.report_result(sum(y)-sum(x), 'difference', ['Sheet!C2','Sheet!B2']
             choices, _ = self.converse(actions, grounding_mode='hierarchical', max_turns=7,
                                         agent_policy='legacy')
         self.assertEqual(choices[-3:], ['convert_excel_to_image', 'convert_excel_to_latex', 'submit_result'])
+
+    def test_adaptive_suggests_without_blocking_either_submission_path(self):
+        self.ws.merge_cells('D1:E1')
+        self.book.save(self.path)
+        read = ('read_excel_region', dict(self.args, range='A1:E5'))
+        for final in (self.submit, ('stop', '7')):
+            for submit in (None, lambda answer: dict(output=answer)):
+                choices, events = self.converse([read, final], agent_policy='adaptive', submit=submit)
+                self.assertEqual(choices, ['read_excel_region', 'auto'])
+                self.assertTrue({'convert_excel_to_latex', 'convert_excel_to_image'} <= self.offered[1])
+                self.assertTrue(any('convert_excel_to_latex on Sheet!A1:E5' in m.get('content', '')
+                                    for m in self.messages if m['role'] == 'user'))
+                self.assertFalse(any('required_views_added' in e for e in events))
+                self.assertEqual(experiment_metrics(events)['view_recommendations'],
+                                 {'convert_excel_to_latex': {'recommended': 1, 'matched': 0}})
+
+    def test_adaptive_view_followup_and_deduplication(self):
+        image = ('convert_excel_to_image', dict(self.args, range='A2:C4'))
+        with patch.dict(agent.FUNCTIONS, convert_excel_to_image=lambda *a, **kw: dict(role='tool', content='ok')):
+            choices, events = self.converse([self.read, self.read, image, self.submit],
+                                             question='Sum the yellow cells', agent_policy='adaptive')
+        self.assertEqual(choices, ['read_excel_region', 'auto', 'auto', 'auto'])
+        self.assertEqual(experiment_metrics(events)['view_recommendations'],
+                         {'convert_excel_to_image': {'recommended': 1, 'matched': 1}})
+        self.assertEqual(next(e['view_recommendations'][0]['matched_turn'] for e in events
+                              if 'view_recommendations' in e), 3)
+
+    def test_adaptive_final_turn_and_repair(self):
+        choices, events = self.converse([self.read, self.calc, self.calc, self.submit],
+                                        agent_policy='adaptive', max_turns=4, enable_region_probe=True)
+        self.assertEqual(choices, ['read_excel_region', 'auto', 'auto', 'submit_result'])
+        self.assertIn('probe_region', self.offered[1])
+        self.assertTrue(any('3 turns left' in str(m.get('content')) for m in self.messages))
+        self.assertTrue(any('2 turns left' in str(m.get('content')) for m in self.messages))
+
+        def submit(answer):
+            if answer == 'bad':
+                raise agent.TrialMismatch('wrong_region')
+            return dict(output=answer)
+
+        choices, events = self.converse([self.read, ('submit_result', dict(answer='bad')), self.submit],
+                                        agent_policy='adaptive', submit=submit)
+        self.assertEqual(choices, ['read_excel_region', 'auto', 'submit_result'])
+        self.assertEqual(experiment_metrics(events)['repair_results'], {'succeeded': 1})
+
+    def test_adaptive_preserves_optional_binding_schedule(self):
+        choices, _ = self.converse([self.read, self.probe, self.resolve, self.submit],
+                                   agent_policy='adaptive', grounding_mode='hierarchical')
+        self.assertEqual(choices, ['read_excel_region', 'probe_region', 'resolve_binding', 'auto'])
+
+    def test_autonomous_and_agenda_have_no_view_recommendations(self):
+        for policy in ('autonomous', 'agenda'):
+            choices, events = self.converse([self.read, self.submit], question='Which cells are bold?',
+                                             agent_policy=policy, max_turns=4)
+            self.assertEqual(choices, ['read_excel_region', 'submit_result'])
+            self.assertNotIn('view_recommendations', experiment_metrics(events))
 
     def test_ecv_retry_checks_only_latest_trial(self):
         solver = SpreadSheetSolver(grounding_mode='hierarchical', enable_execution_verification=True,
